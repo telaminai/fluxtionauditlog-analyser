@@ -2,6 +2,10 @@
 
 The first column, **recordIndex**, is the record's original zero-based index in the open log: the first record is 0. Filtering and sorting never renumber it. Use that number in assistant requests such as `goto {recordIndex: 7}`. Topology shows the same `recordIndex`; **position** is the one-based place in the filtered view, and **step** or **logged** counts entries within that record.
 
+![Filtered records keep their original record indexes](../assets/record-index.png)
+
+These three records keep indexes 17, 18 and 19 even though earlier lifecycle records are filtered out.
+
 These are the core surfaces — the ones you spend most time in. They're all **views over the same
 Fluxtion audit log**: the log is the source of truth, and the table, detail viewer, search, filter,
 summary, graphs and assistant are just different lenses on it. Narrow the view once and everything
