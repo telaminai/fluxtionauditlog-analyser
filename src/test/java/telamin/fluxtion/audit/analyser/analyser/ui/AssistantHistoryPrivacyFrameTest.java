@@ -1,0 +1,186 @@
+package telamin.fluxtion.audit.analyser.analyser.ui;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import telamin.fluxtion.audit.analyser.analyser.config.AppConfig;
+import telamin.fluxtion.audit.analyser.analyser.session.SessionDriver;
+import telamin.fluxtion.audit.analyser.analyser.session.resume.ResumeEvents;
+import telamin.fluxtion.audit.analyser.analyser.session.resume.SessionResumeStore;
+import java.awt.GraphicsEnvironment;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static telamin.fluxtion.audit.analyser.analyser.ui.AsyncOpenInterleavingFrameTest.*;
+
+/** Exercises the real context boundary without ever showing or focusing a window. */
+class AssistantHistoryPrivacyFrameTest {
+    @Test
+    void recentBundleNamesAndNotesStayOnTheMachine(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                assertFalse(f.frame.isVisible());
+                AppConfig cfg = (AppConfig) field(f.frame, "config");
+                cfg.addRecentBundle(tmp.resolve("DEMO-other-work.fexp").toString(), "DEMO-other-identity", "DEMO-private-note");
+                var result = f.ex.render("context", Map.of());
+                assertTrue(result.ok(), result.toJson());
+                String context = result.toJson();
+                assertFalse(context.contains("DEMO-other-work"), "E26: unopened bundle paths must not reach an assistant");
+                assertFalse(context.contains("DEMO-other-identity"));
+                assertFalse(context.contains("DEMO-private-note"));
+                var projection = f.ex.render("context", Map.of("sections", List.of("project")));
+                assertTrue(projection.ok(), projection.toJson());
+                String selected = projection.toJson();
+                assertFalse(selected.contains("DEMO-other-work"), "a section projection cannot bypass the boundary");
+                assertEquals(1, cfg.recentBundles.size(), "the person's history remains intact");
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+
+    @Test
+    void anUnacceptedRecoveryOfferDoesNotDiscloseItsFiles(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                SessionDriver session = (SessionDriver) field(f.frame, "session");
+                session.submit(new ResumeEvents.Activated(null));
+                var recovery = session.processor().sessionRecovery;
+                var saved = new SessionResumeStore.Snapshot(SessionResumeStore.NO_PROJECT, "2026-12-29T12:00:00Z",
+                        List.of(new SessionResumeStore.Identity("log", tmp.resolve("DEMO-previous-session.yaml").toString(), null, null)), Map.of());
+                session.submit(new ResumeEvents.OfferLoaded(recovery.generation(), SessionResumeStore.NO_PROJECT, saved, null));
+                assertNotNull(recovery.candidate(), "the person's recovery offer is retained");
+                var result = f.ex.render("context", Map.of());
+                assertTrue(result.ok(), result.toJson());
+                String context = result.toJson();
+                assertFalse(context.contains("DEMO-previous-session"), "E26: an unaccepted restore is other work");
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+    @Test
+    void pictureAndReelCannotPaintThePrivateStartHistory(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                AppConfig cfg = (AppConfig) field(f.frame, "config");
+                cfg.recentProjects.add(tmp.resolve("DEMO-other-project").toString());
+                StartPanel start = (StartPanel) field(f.frame, "startPanel");
+                start.setRecentProjects(cfg.recentProjects);
+                try {
+                    var show = MainFrame.class.getDeclaredMethod("showWorkspace", boolean.class);
+                    show.setAccessible(true);
+                    show.invoke(f.frame, true);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+                f.frame.getContentPane().setSize(500, 400);
+                assertNull(f.frame.composeImage(f.frame.getContentPane()),
+                        "E26: picture/reel composition must refuse the private start page");
+                var control = (telamin.fluxtion.audit.analyser.analyser.llm.AppControl) field(f.frame, "actionControl");
+                Path output = tmp.resolve("private-picture.png");
+                var refused = control.screenshot(output.toString(), "window");
+                assertFalse(refused.ok());
+                assertTrue(refused.error().contains("private history"));
+                assertFalse(java.nio.file.Files.exists(output));
+                assertTrue(start.isVisible(), "the human start page is not hidden to take a picture");
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+
+    @Test
+    void pictureAndReelCannotPaintAnOpenRecentMenu(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                var menu = (javax.swing.JMenu) field(f.frame, "recentProjectsMenu");
+                menu.add("DEMO-other-project");
+                var manager = javax.swing.MenuSelectionManager.defaultManager();
+                try {
+                    manager.setSelectedPath(new javax.swing.MenuElement[]{menu, menu.getPopupMenu()});
+                    f.frame.getContentPane().setSize(500, 400);
+                    assertNull(f.frame.composeImage(f.frame.getContentPane()),
+                            "E26: an open recent submenu is private even in an active workspace");
+                    assertFalse(f.frame.isVisible());
+                } finally { manager.clearSelectedPath(); }
+            });
+        }
+    }
+
+    @Test
+    void privateRecoveryDetailsRemainReadableOnTheHumanStartPage(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                SessionDriver session = (SessionDriver) field(f.frame, "session");
+                session.submit(new ResumeEvents.Activated(null));
+                session.submit(new ResumeEvents.OfferLoaded(session.processor().sessionRecovery.generation(),
+                        SessionResumeStore.NO_PROJECT, null, "Cannot read DEMO-private-recovery-file"));
+                try {
+                    var refresh = MainFrame.class.getDeclaredMethod("refreshProjectPanel");
+                    refresh.setAccessible(true); refresh.invoke(f.frame);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+                var start = (StartPanel) field(f.frame, "startPanel");
+                assertTrue(componentText(start).contains("DEMO-private-recovery-file"),
+                        "privacy must not erase the person's recovery explanation");
+                try {
+                    var show = MainFrame.class.getDeclaredMethod("showWorkspace", boolean.class);
+                    show.setAccessible(true); show.invoke(f.frame, true);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+                f.frame.getContentPane().setSize(500, 400);
+                assertNull(f.frame.composeImage(f.frame.getContentPane()), "private recovery details cannot enter a reel");
+                var reply = f.ex.render("context", Map.of());
+                assertTrue(reply.ok());
+                assertFalse(reply.toJson().contains("DEMO-private-recovery-file"));
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+
+    @Test
+    void setAsideEditsFromALeftProjectStayOffAssistantContext(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                SessionDriver session = (SessionDriver) field(f.frame, "session");
+                session.submit(new telamin.fluxtion.audit.analyser.analyser.session.SessionEvents.ProjectProfileSetAside(
+                        "…/DEMO-previous-project-unsaved.settings"));
+                var reply = f.ex.render("context", Map.of());
+                assertTrue(reply.ok(), reply.toJson());
+                assertFalse(reply.toJson().contains("DEMO-previous-project"),
+                        "E26: set-aside files belong to the project that was left");
+                assertTrue(session.processor().profileOnDisk.state().toString().contains("DEMO-previous-project"),
+                        "the local human recovery location is retained");
+            });
+        }
+    }
+
+    @Test
+    void aPreviousProjectsSetAsideStatusCannotEnterAPicture(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                SessionDriver session = (SessionDriver) field(f.frame, "session");
+                session.submit(new telamin.fluxtion.audit.analyser.analyser.session.SessionEvents.ProjectProfileSetAside(
+                        "…/DEMO-previous-project-unsaved.settings"));
+                var status = (javax.swing.JLabel) field(f.frame, "status");
+                status.setText("Unsaved project edits kept in …/DEMO-previous-project-unsaved.settings — they could not be saved to the profile");
+                f.frame.getContentPane().setSize(500, 400);
+                assertNull(f.frame.composeImage(f.frame.getContentPane()),
+                        "E26: a retained recovery filename in the status line is private too");
+                assertTrue(status.getText().contains("DEMO-previous-project"), "human status is untouched");
+            });
+        }
+    }
+
+    private static String componentText(java.awt.Component c) {
+        StringBuilder text = new StringBuilder();
+        if (c instanceof javax.swing.JLabel label) text.append(label.getText());
+        if (c instanceof javax.swing.text.JTextComponent field) text.append(field.getText());
+        if (c instanceof java.awt.Container container)
+            for (var child : container.getComponents()) text.append(componentText(child));
+        return text.toString();
+    }
+
+}

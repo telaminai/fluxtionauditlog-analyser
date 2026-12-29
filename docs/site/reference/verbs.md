@@ -260,6 +260,11 @@ prompt and is served as `context.vocabulary.text`, so the assistant reads `live`
     full `context`. On the fixed test fixture the full response is 1709 bytes, `["menus"]` 541 and
     `["pairing"]` 817 — measured, not a promise about your session.
 
+Machine history is private: `bundles.recent` and `bundles.inProject` do not enumerate unopened bundles.
+An opened bundle is described by `project.bundle`. `restoration` reports state, generation, availability and per-input check statuses (unchanged, content changed or unavailable);
+input paths, identities and detailed recovery errors stay on the person's start page, including for section projections.
+Picture and reel capture refuse visible private start-page history or an open recent-file submenu before exposing it.
+
 `context` is also what the **Project panel** draws ([The Project panel](../user-guide/project-panel.md)): one payload, two
 readers. It reports the graph whether or not a log is open, `log.openedBy` (you, the action socket, the
 command line that started the app, or — for a log the app reopened by itself — *the previous session,

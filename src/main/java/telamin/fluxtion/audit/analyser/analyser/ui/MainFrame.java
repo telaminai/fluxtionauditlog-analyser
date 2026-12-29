@@ -1175,7 +1175,7 @@ public final class MainFrame extends JFrame {
             var context = actionControl.context().payload();
             projectPanel.render(ProjectModel.from(context));
             renderMachinePanel(context);
-            if (startPanel != null) startPanel.renderProject(context);
+            if (startPanel != null) startPanel.renderProject(startPageContext(context));
         } catch (RuntimeException e) {
             // the panel is a courtesy view of state that already exists; it must never take the app down
             projectPanel.render(ProjectModel.from(null));
@@ -1661,12 +1661,19 @@ public final class MainFrame extends JFrame {
         return sessionSnapshot().provenanceSource();
     }
 
-    /**
-     * Show the start page across the workspace when there is no log, and the investigation when there is.
-     */
+    /** The start page is the person's local recovery surface, not an assistant response. */
+    private Map<String, Object> startPageContext(Map<String, Object> context) {
+        // The person's recovery explanation can name files that have not been opened. It is local
+        // presentation only; assistant replies and the Project panel retain the disclosure projection.
+        Map<String, Object> human = new java.util.LinkedHashMap<>(context);
+        if (session != null) human.put("restoration", session.processor().sessionRecovery.echo());
+        return human;
+    }
+
+    /** Show the start page with no open investigation; keep its private history local. */
     private void syncRecordsCard() {
         if (startPanel != null) {
-            if (actionControl != null) startPanel.renderProject(actionControl.context().payload());
+            if (actionControl != null) startPanel.renderProject(startPageContext(actionControl.context().payload()));
             startPanel.setRecentProjects(config.recentProjects);
             startPanel.setRecentBundles(config.recentBundles);
             boolean designOpen = session != null && session.processor().designSession.path() != null;
@@ -4562,13 +4569,34 @@ public final class MainFrame extends JFrame {
         }
     }
 
+    /** Shared picture/reel boundary: human history is not an assistant-readable surface. */
+    private boolean captureContainsPrivateHistory() {
+        if (session != null) {
+            var disk = session.processor().profileOnDisk.state();
+            if (disk != null && disk.get("setAside") instanceof String previous
+                    && !previous.isBlank() && status.getText() != null && status.getText().contains(previous)) return true;
+        }
+        if (startPanel != null && startPanel.isVisible()) {
+            if (!config.recentProjects.isEmpty() || !config.recentBundles.isEmpty()) return true;
+            if (session != null) {
+                Object state = session.processor().sessionRecovery.echo().get("state");
+                if (!java.util.Set.of("idle", "none", "checking").contains(state)) return true;
+            }
+        }
+        for (javax.swing.MenuElement item : javax.swing.MenuSelectionManager.defaultManager().getSelectedPath()) {
+            if (item == recentMenu || item == recentGraphmlMenu || item == recentProjectsMenu) return true;
+        }
+        return false;
+    }
+
     /**
      * Paint {@code target} into an image, with the open menus and the live spotlight composited onto it — what the
      * {@code screenshot} verb writes, and what a reel's frames are (#82). Extracted so the two cannot diverge: a
      * reel whose frames were missing the spotlight would be a walkthrough that points at nothing.
      */
     java.awt.image.BufferedImage composeImage(java.awt.Component target) {
-        if (target == null || target.getWidth() <= 0 || target.getHeight() <= 0) return null;
+        if (target == null || target.getWidth() <= 0 || target.getHeight() <= 0
+                || captureContainsPrivateHistory()) return null;
         java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(
                 target.getWidth(), target.getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
         java.awt.Graphics2D g = img.createGraphics();
@@ -8311,45 +8339,6 @@ public final class MainFrame extends JFrame {
         return found;
     }
 
-    private boolean exchangeHasBundles() {
-        Path dir = projectBundleDir();
-        return dir != null && !bundlesUnder(dir).isEmpty();
-    }
-
-    /**
-     * #80: what evidence THIS PROJECT holds, as opposed to what this laptop happens to have opened. The
-     * exchange directory is project tier by design and is where {@code report {bundle}} writes; nothing
-     * read it back. Only name and size: reading each manifest is a zip open per file on every context call.
-     */
-    private void bundlesInProject(Map<String, Object> bundles) {
-        Path dir = projectBundleDir();
-        if (dir == null) return;
-        var exchange = telamin.fluxtion.audit.analyser.analyser.config.ExchangeDir.of(config);
-        bundles.put("inProjectDir", dir.toString());
-        // whose directory this is. It falls back to the MACHINE's export directory when no project
-        // declares one, the exchange opt-in is off, or a project value was refused -- and calling that
-        // "this project's" was simply the wrong tier in the wording (review, 2026-09-30).
-        bundles.put("inProjectDirTier", exchange.fromProject() ? "project" : "machine");
-        if (exchange.refusal() != null) bundles.put("inProjectDirRefusal", exchange.refusal());
-        List<Map<String, Object>> found = new java.util.ArrayList<>();
-        for (Path f : bundlesUnder(dir)) {
-            Map<String, Object> one = new java.util.LinkedHashMap<>();
-            one.put("path", f.toString());
-            one.put("name", dir.relativize(f).toString());
-            try {
-                one.put("bytes", Files.size(f));
-            } catch (java.io.IOException ignored) {
-                // listed without a size rather than dropped: it is still there to open
-            }
-            found.add(one);
-        }
-        bundles.put("inProject", found);
-        bundles.put("inProjectNote", "every .fexp in the exchange directory in force ('inProjectDirTier' "
-                + "says whether the project declared it or it is this machine's own) and one level below, "
-                + "whether or not this machine has opened one; open one with open {bundle}. Identity and "
-                + "notes are not read here — that is a zip open each — so they appear only in 'recent'");
-    }
-
     /** Re-render the start page's two recent lists from config — the one place that does it. */
     private void refreshStartRecents() {
         if (startPanel == null) return;
@@ -10427,7 +10416,8 @@ public final class MainFrame extends JFrame {
             if (recovery == null || !Boolean.TRUE.equals(session().processor().sessionRecovery.echo().get("available")))
                 return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.error("No unaccepted session offer is available");
             recovery.dismiss(session().processor().sessionRecovery.generation());
-            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", session().processor().sessionRecovery.echo());
+            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(
+                    session().processor().sessionRecovery.echo()));
         }
 
         @Override public telamin.fluxtion.audit.analyser.analyser.llm.ActionResult restoreSession() {
@@ -10435,7 +10425,8 @@ public final class MainFrame extends JFrame {
             if (!Boolean.TRUE.equals(session().processor().sessionRecovery.echo().get("available")))
                 return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.error("No unaccepted session offer is available; inspect context.restoration");
             recovery.restore(session().processor().sessionRecovery.generation());
-            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", session().processor().sessionRecovery.echo());
+            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(
+                    session().processor().sessionRecovery.echo()));
         }
 
         @Override
@@ -11208,6 +11199,11 @@ public final class MainFrame extends JFrame {
             if (path == null || path.isBlank()) {
                 return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.error("'path' is required");
             }
+            // Refuse before opening a menu, taking focus, exposing native bounds, or creating a file.
+            if (captureContainsPrivateHistory()) {
+                return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.error(
+                        "Picture unavailable while private history is visible. Return to the workspace and close recent-file menus.");
+            }
             // menu:<Name> opens a top-level menu and leaves it open, so a NATIVE screen capture of the
             // returned windowBounds includes the popup. The painted fallback cannot: a Swing popup is a
             // separate layer, not part of the content pane's paint. menu:close puts it back.
@@ -11497,34 +11493,26 @@ public final class MainFrame extends JFrame {
             // after a close or switch, where the window's unsaved edits were set aside
             if (session != null) {
                 var disk = session.processor().profileOnDisk.state();
-                if (disk != null) proj.put("profileOnDisk", disk);
+                if (disk != null) {
+                    // This local recovery path deliberately survives leaving its project. It belongs
+                    // to the person's status line, not the newly opened project's assistant context.
+                    var current = new java.util.LinkedHashMap<>(disk);
+                    current.remove("setAside");
+                    if (!current.isEmpty()) proj.put("profileOnDisk", current);
+                }
             }
             out.put("project", proj);
             if (session != null) proj.put("assistant", telamin.fluxtion.audit.analyser.analyser.assistant.localagent.ActivityText
                     .context(sessionSnapshot().localAgent(), localAgentStore::text));
             if (session != null && !sessionSnapshot().projectOutputs().pendingKinds().isEmpty())
                 proj.put("pendingOutputOffers", sessionSnapshot().projectOutputs().pendingKinds());
-            // #73: what this machine has been sent. A recipient could not otherwise find out what bundles they
-            // hold — there is no list verb, and an unpacked working copy appears only as a recent LOG path.
-            // need.test: up to 25 stat calls, so do not run them for a projection that did not ask. The same
-            // shape §H feedback 17 found: a projection paying for a read it did not ask for.
-            if (need.test("bundles") && (!config.recentBundles.isEmpty() || exchangeHasBundles())) {
-                List<Map<String, Object>> recent = new java.util.ArrayList<>();
-                for (var b : config.recentBundles) {
-                    Map<String, Object> row = new java.util.LinkedHashMap<>();
-                    row.put("path", b.path());
-                    row.put("present", java.nio.file.Files.isRegularFile(Path.of(b.path())));
-                    if (!b.identity().isEmpty()) row.put("identity", b.identity());
-                    if (!b.notes().isEmpty()) row.put("notes", b.notes());
-                    recent.add(row);
-                }
+            // Machine history belongs to the person's start page, not an assistant's context.
+            // An opened bundle is described by project.bundle above; discovery is not consent to open.
+            if (need.test("bundles")) {
                 Map<String, Object> bundles = new java.util.LinkedHashMap<>();
-                bundles.put("recent", recent);
-                bundlesInProject(bundles);
-                bundles.put("workingCopies",
-                        telamin.fluxtion.audit.analyser.bundle.EvidenceBundle.workingCopiesRoot().toString());
-                bundles.put("note", "opened on this machine; identity and notes are as they were AT open, "
-                        + "and the notes are the sender's words, not a fact about the evidence");
+                bundles.put("recent", List.of());
+                bundles.put("inProject", List.of());
+                bundles.put("note", "Bundle history stays on the start page. An opened bundle appears in project.bundle.");
                 out.put("bundles", bundles);
             }
             if (project.hasProject() && need.test("skills")) {
@@ -11636,7 +11624,8 @@ public final class MainFrame extends JFrame {
             out.put("handoff", handoff.toContext(project.hasProject()));
             if (session != null) {
                 out.put("design", session.processor().designSession.echo());
-                out.put("restoration", session.processor().sessionRecovery.echo());
+                out.put("restoration", telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(
+                        session.processor().sessionRecovery.echo()));
             }
             if (!designWentOut.isEmpty()) out.put("designSpotlights", Map.of("wentOut", java.util.List.copyOf(designWentOut)));
             // M38.3: the environments the project declares, so an agent can name one when it opens a log

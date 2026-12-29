@@ -39,7 +39,7 @@ is in both, so there is no rule about which wins.
 | Session-recovery candidates | machine | never | never |
 
 Regenerating a processor needs **compiler sign-in**, which is not an analyser setting: the build signs in with
-`mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login` (in CI, `FLUXTION_API_TOKEN`). **AI ▸ Compiler account…** shows your compiler account (plan, usage, signed-in email); it shares the machine sign-in with builds; environment and property overrides can select another account; its credential is kept in the owner-only shared machine file `~/.fluxtion/credentials`, and neither can enter a profile, a
+`mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login` (in CI, `FLUXTION_API_TOKEN`). **AI ▸ Compiler account…** shows your compiler account (plan, usage, signed-in email); it shares the machine sign-in with builds; environment and property overrides can select another account; its credential is kept in the owner-only shared machine file `~/.fluxtion/credentials`, and neither can enter a profile, a
 settings file or a bundle ([Connect a compiler account](../getting-started.md#connect-a-compiler-account)).
 
 !!! note "A shared settings file cannot turn on External MCP/REST access"
@@ -358,9 +358,9 @@ identities; a replaced file cannot silently acquire the old cursor. Recovery rep
 visible/total count and any saved chart window wholly outside the log. A pin is preserved deliberately:
 unpin that chart explicitly to follow the current data.
 
-`context.restoration` reports the offer, verification, pending opens and final outcome. Use
+`context.restoration` reports the state and whether an offer is available. Detailed input paths and refusal explanations stay on the start page. Use
 `open {restore: "last"}` to accept or `open {restore: "dismiss"}` to decline, each alone. A pending response
-is not proof that the files loaded: wait for the final state and inspect the outcome. Neither action runs
+is not proof that the files loaded: wait for the final state and inspect the inputs actually opened in `context`. Neither action runs
 the project, its build scripts or its runbooks. If a newer open supersedes recovery, its state returns
 to `offered`; wait for that open to finish before accepting again, or dismiss the offer. Buttons retain
 the generation of the offer they displayed, so a stale button cannot accept another project's offer. An MCP request
@@ -374,9 +374,7 @@ Each candidate also records which profile captured it. The identity is a random 
 analyser writes into the profile once, when it creates the profile, and keeps on every later save. It is
 taken when the session is captured, not later when the candidate is written out. A project deleted and
 created again at the same location has a new profile with a new nonce, so it is not offered the old
-project's session even though the path matches. The offer is withheld, and `context.restoration` reports
-`capturedBy: "different profile at this path"`, when the session was captured (`capturedAt`) and what it
-would have opened (`inputs`). A re-extracted download is withheld too: its profile usually has no nonce
+project's session even though the path matches. The offer is withheld, and the start page explains the identity mismatch. Assistant context does not expose the saved inputs or identity of an unaccepted session. A re-extracted download is withheld too: its profile usually has no nonce
 yet (see below).
 
 The nonce is part of the file's contents, not a file-system property, so it behaves the same on macOS,
@@ -778,3 +776,5 @@ applied. On apply:
 - **Single values** (the active processor, the assistant's two action limits, the LLM fields) are overwritten only when
   present and ticked.
 
+
+A file holding unsaved edits from a project you left is named on your local status line. That earlier-project filename is withheld from assistant context; pictures and reels wait until the status line no longer shows it.

@@ -328,4 +328,34 @@ class EvidenceCaptureTest {
         assertEquals("WRITING", capture(d).phase(), "a stale result changes nothing");
         assertNull(capture(d).identity());
     }
+    @Test
+    void aCompletedCaptureCannotDiscloseThePreviousLogsBundleAfterSwitch() {
+        FakeSessionAdapter a = new FakeSessionAdapter();
+        SessionDriver d = opened(a);
+        d.submit(ok(401));
+        var effect = a.captures.get(0);
+        d.submit(new SessionEvents.BundleWritten(effect.ticket(), effect.generation(), PATH,
+                "DEMO-private-identity", List.of("DEMO-private-bundle-note")));
+        assertEquals(PATH, capture(d).path(), "the current capture remains useful");
+        SessionFixtures.openLog(d, a, "/logs/DEMO-next.yaml");
+        assertNull(capture(d).path(), "an old capture is not evidence opened in the new session");
+        assertNull(capture(d).identity());
+        assertTrue(capture(d).lines().isEmpty());
+    }
+
+    @Test
+    void aPendingCaptureAndItsLateFailureCannotDisclosePreviousLogDetails() {
+        FakeSessionAdapter a = new FakeSessionAdapter();
+        SessionDriver d = opened(a);
+        d.submit(ok(402));
+        var effect = a.captures.get(0);
+        SessionFixtures.openLog(d, a, "/logs/DEMO-next.yaml");
+        assertNull(capture(d).path(), "even a pending capture cannot name another session's output");
+        d.submit(new SessionEvents.BundleWriteFailed(effect.ticket(), effect.generation(), "Cannot write DEMO-private-folder"));
+        assertFalse(capture(d).reason().contains("DEMO-private-folder"));
+        assertFalse(capture(d).answer().reason().contains("DEMO-private-folder"));
+        d.submit(ok(403));
+        assertEquals(PATH, capture(d).path(), "a new capture is owned by the new log");
+    }
+
 }

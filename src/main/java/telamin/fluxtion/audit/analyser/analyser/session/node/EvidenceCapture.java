@@ -32,6 +32,9 @@ import java.util.List;
  */
 public class EvidenceCapture implements EventLogSource {
 
+    private static final String SWITCHED_WHILE_WRITING = "another log was opened while the bundle was being written — it was deleted, because it would mix two sessions";
+    private static final String CLOSED_WHILE_WRITING = "the log was closed while the bundle was being written — it was deleted, because it would mix two sessions";
+
     private final OpenLog openLog;
     private final OperationGate gate;
     @PushReference
@@ -70,6 +73,7 @@ public class EvidenceCapture implements EventLogSource {
         if (refusal != null) {
             if (!"WRITING".equals(phase)) {
                 phase = "REFUSED";
+                generation = openLog.generation(); // this refusal belongs to the current request, not an older capture
                 reason = refusal;
                 path = null;
                 identity = null;
@@ -147,8 +151,7 @@ public class EvidenceCapture implements EventLogSource {
         if (!openLog.isOpen() || openLog.generation() != e.generation()) {
             // the walk-save rule, applied to the copy: it was read against a log that is no longer the open one
             phase = "REFUSED";
-            reason = (openLog.isOpen() ? "another log was opened" : "the log was closed")
-                    + " while the bundle was being written — it was deleted, because it would mix two sessions";
+            reason = openLog.isOpen() ? SWITCHED_WHILE_WRITING : CLOSED_WHILE_WRITING;
             identity = null;
             lines = List.of();
             auditLog.info("captureIncoherent", reason).info("generation", e.generation()).info("now", openLog.generation());
@@ -223,6 +226,15 @@ public class EvidenceCapture implements EventLogSource {
 
     /** The published state — immutable, for the snapshot. */
     public CaptureState state() {
+        if (generation >= 0 && generation != openLog.generation()) {
+            // Keep the in-flight ticket internally: its completion must still delete an incoherent
+            // output and finish cleanup. The next log must not inherit its path, notes or raw errors.
+            String safeReason = SWITCHED_WHILE_WRITING.equals(reason) || CLOSED_WHILE_WRITING.equals(reason)
+                    ? reason : "This capture belongs to a previous log; its details are private.";
+            var safeAnswer = new CaptureState.Answer(answer.request(), answer.accepted(),
+                    answer.reason().isEmpty() ? "" : safeReason);
+            return new CaptureState(phase, ticket, null, null, safeReason, List.of(), safeAnswer);
+        }
         return new CaptureState(phase, ticket, path, identity, reason, lines, answer);
     }
 }
