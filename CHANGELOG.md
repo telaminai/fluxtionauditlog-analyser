@@ -6,6 +6,8 @@ Add a line under **[Unreleased]** with every user-visible change; the release wo
 
 ## [Unreleased]
 
+## [1.43.0] - 2026-12-29
+
 ### Added
 
 - The Records table shows the original, zero-based `recordIndex`, matching the API. Topology names the same record after filtering or sorting; its separate position and step counts are labelled as such.
