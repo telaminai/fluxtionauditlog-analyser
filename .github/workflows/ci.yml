@@ -79,6 +79,8 @@ jobs:
 
       - name: dispatch bench harness tests (M46/W10)
         run: python3 -m unittest tools/bench/test_dispatch_bench.py
+      - name: Documentation link checker controls (offline)
+        run: python3 tools/bench/test_reference_set_bench.py
       # M48: the resolver and mode selector carry a product argument. Without this line a
       # regression only fails when somebody remembers a separate command.
       - name: Resolver and mode-selector smoke tests

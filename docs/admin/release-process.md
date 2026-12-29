@@ -109,6 +109,7 @@ over the action socket with a hard per-call timeout, and exits non-zero on any f
       `python3 tools/verify_project_chart_review.py --mode display` on a display; it passes
       `-Djava.awt.headless=false` directly and checks missing, empty and skipped suites.
       `-DargLine` alone is not a substitute.
+- [ ] `python3 tools/bench/reference-set-bench.py --shipped` — fetch every shipped documentation link; refuse HTTP-200 moved-page stubs and missing section anchors. This network check stays outside `mvn test`; offline checker controls run in CI.
 - [ ] `mvn package` — report total / failures / errors / skips separately.
 - [ ] `python3 tools/verify-m46-agent-api.py` — first verdict after open, no REST hang, honest echoes, `open {analysis}`
 - [ ] `python3 tools/verify-m48-handoff.py` — the shared canvas through `open {posture | record}`
