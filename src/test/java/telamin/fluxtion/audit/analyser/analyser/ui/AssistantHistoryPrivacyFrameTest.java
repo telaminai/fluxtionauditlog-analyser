@@ -174,6 +174,44 @@ class AssistantHistoryPrivacyFrameTest {
         }
     }
 
+    @Test
+    void anOpenProjectDoesNotListDefinitionsFromOwnSettings(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        var own = new AppConfig();
+        own.reports.add(new telamin.fluxtion.audit.analyser.analyser.report.ReportSpec(
+                "DEMO-own-report", "DEMO-own-title", "", "DEMO-own-notes", null, null, List.of()));
+        own.walks.add(new telamin.fluxtion.audit.analyser.analyser.walk.WalkSpec(
+                "DEMO-own-walk", "DEMO-own-walk-title", "person", "", "", null, List.of(),
+                List.of(new telamin.fluxtion.audit.analyser.analyser.walk.WalkSpec.Step(
+                        "DEMO-own-caption", null, List.of())), Map.of()));
+        own.eventProcessorFqns.add("com.acme.DEMOOwnProcessor");
+        Path home = java.nio.file.Files.createDirectories(tmp.resolve("home"));
+        var store = new telamin.fluxtion.audit.analyser.analyser.config.ConfigStore(
+                home.resolve(".fluxtion-analyser/config"));
+        store.save(own);
+        Path profile = telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.pathFor(tmp.resolve("project"));
+        telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.save(profile, new AppConfig(),
+                new telamin.fluxtion.audit.analyser.analyser.config.SettingsShare());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                AppConfig loaded = (AppConfig) field(f.frame, "config");
+                assertEquals(1, loaded.reports.size(), "control: the own-settings report was loaded");
+                assertEquals(1, loaded.walks.size(), "control: the own-settings walk was loaded");
+                assertTrue(loaded.eventProcessorFqns.contains("com.acme.DEMOOwnProcessor"));
+                var opened = f.ex.render("open", Map.of("project", profile.toString()));
+                assertTrue(opened.ok(), opened.toJson());
+                for (String verb : List.of("context", "report", "walk")) {
+                    var reply = f.ex.render(verb, Map.of());
+                    if (verb.equals("context")) assertTrue(reply.ok(), reply.toJson());
+                    else assertFalse(reply.ok(), "incomplete calls refuse and may list available definitions");
+                    assertFalse(reply.toJson().contains("DEMO-own-"), verb + " must not list own-settings definitions");
+                    assertFalse(reply.toJson().contains("DEMOOwnProcessor"), verb + " must not list own-settings processors");
+                }
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+
     private static String componentText(java.awt.Component c) {
         StringBuilder text = new StringBuilder();
         if (c instanceof javax.swing.JLabel label) text.append(label.getText());
