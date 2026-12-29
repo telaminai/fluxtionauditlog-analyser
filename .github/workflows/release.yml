@@ -54,7 +54,7 @@ jobs:
       - name: Commit changelog + tag
         run: |
           git config user.name  "greg higgins"
-          git config user.email "gregphiggins@gmail.com"
+          git config user.email "greg.higgins@telamin.com"
           git add CHANGELOG.md
           git commit -m "Release ${{ inputs.version }} — stamp changelog"
           git tag "v${{ inputs.version }}"
