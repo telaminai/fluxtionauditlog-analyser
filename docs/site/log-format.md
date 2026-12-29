@@ -12,6 +12,17 @@ replayable. See [Producing an audit log](producing-a-log.md) for how a processor
     and open it with **Audit log ▸ Open log…**. Everything in [Diagnose in the analyser](inapp/index.md) works
     against it.
 
+## Failed cycles and repeated calls
+
+When the producer records a failure, the Logical and Text views retain `failed` and `failure`.
+`failure` is the recorded exception class, not its message. An absent field makes no claim of success.
+Binary invocation markers also stay separate: two calls on the same node appear as two entries, in their
+recorded order, for both older and current binary logs.
+
+![The Logical view showing the recorded failed cycle and its exception class](assets/failed-cycle.png)
+
+*Actual Logical view of the released runtime's failed-cycle fixture; no exception message is recorded.*
+
 ## An example record
 
 Records are separated by a `---` line. Here is one real record (an exported service call):

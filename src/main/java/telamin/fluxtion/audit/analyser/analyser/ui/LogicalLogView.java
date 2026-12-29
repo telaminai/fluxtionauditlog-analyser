@@ -90,6 +90,9 @@ public final class LogicalLogView {
                     sb.append("  ").append(line.strip()).append('\n');
                 }
             }
+            // Recorded claims only: a legacy record without these fields is not a successful cycle.
+            if (record.failed() != null) sb.append("  failed: ").append(record.failed()).append('\n');
+            if (record.failure() != null) sb.append("  failure: ").append(EvidenceText.name(record.failure())).append('\n');
             if (record.brokenAtLine() > 0) {
                 // UPS-1: not "no node logged" — the node logs are there and were deliberately not read
                 sb.append("  (node logs not read: this record's structure breaks at its line ").append(record.brokenAtLine())

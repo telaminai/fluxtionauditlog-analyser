@@ -38,6 +38,35 @@ class LogicalLogViewTest {
     }
 
     @Test
+    void releasedBinaryFailureIsVisibleInTheLogicalView(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        var file = dir.resolve("DEMO-failed.flxa");
+        java.nio.file.Files.write(file,
+                com.telamin.fluxtion.runtime.audit.conformance.FlxaConformanceCorpus.committed("f27-failed-cycle"));
+        var store = telamin.fluxtion.audit.analyser.analyser.spi.SpiLogStore.open(
+                new telamin.fluxtion.audit.analyser.analyser.spi.binary.BinaryAuditReader(), file);
+        var layout = LogicalLogView.layout(List.of(store.record(0), store.record(1)));
+        String failed = layout.text().substring(0, layout.recordStarts().get(1));
+        String next = layout.text().substring(layout.recordStarts().get(1));
+        assertTrue(failed.contains("  failed: true\n  failure: java.lang.IllegalStateException\n"),
+                "B41: a failed event must show its exception class on the Logical tab too");
+        assertFalse(next.contains("failed:"), "the next record has no failure claim");
+        assertFalse(next.contains("IllegalStateException"));
+    }
+
+    @Test
+    void failureMetadataIsLiteralAndAbsenceDoesNotClaimSuccess() {
+        var explicit = LogRecord.builder().event("DEMO").failed(false)
+                .failure("<html>DEMO\nother").build();
+        String text = LogicalLogView.layout(List.of(explicit)).text();
+        assertTrue(text.contains("  failed: false\n"));
+        assertTrue(text.contains("\\n"), "foreign line breaks are escaped, not a forged node row");
+        assertFalse(text.contains("\nother"));
+        String unknown = LogicalLogView.layout(List.of(LogRecord.builder().event("DEMO").build())).text();
+        assertFalse(unknown.contains("failed:"));
+        assertFalse(unknown.contains("success"));
+    }
+
+    @Test
     void everyNodeGetsABlockAndEveryValueItsOwnLine() throws IOException {
         List<LogRecord> records = fixture("demo-quote-audit.yaml");
         LogicalLogView.Layout layout = LogicalLogView.layout(records);
