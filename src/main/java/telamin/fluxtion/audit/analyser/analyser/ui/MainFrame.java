@@ -512,6 +512,10 @@ public final class MainFrame extends JFrame {
                 int modelRow = tablePanel.modelRowAt(index);
                 return store == null || modelRow < 0 ? null : store.record(modelRow);
             }
+
+            @Override public int originalRecordIndex(int viewIndex) {
+                return store == null ? -1 : tablePanel.modelRowAt(viewIndex);
+            }
         });
         // cursor rolled into another record → move the table selection to match
         topologyPanel.onRecordChanged(filteredIndex -> {

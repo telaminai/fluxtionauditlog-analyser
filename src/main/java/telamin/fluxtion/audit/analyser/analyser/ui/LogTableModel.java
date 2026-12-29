@@ -9,7 +9,7 @@ import javax.swing.table.AbstractTableModel;
  * Virtual table model backed entirely by the {@link LogIndex} — every column is index-resident, so
  * scrolling never parses node-logs (spec §8.2). Node-logs are shown only in the detail viewer.
  *
- * <p>Columns: eventTime, logTime, groupingId, event, callback, eventToString, thread, nodeLogs,
+ * <p>Columns: recordIndex (zero-based, stable through filtering/sorting), eventTime, logTime, groupingId, event, callback, eventToString, thread, nodeLogs,
  * endTime. Display rules (improvements.md): for {@code ExportFunctionAuditEvent} the {@code event}
  * cell is blank (it is noise — the callback carries the meaning) and {@code eventToString} shows the
  * short {@code DeclaringClass.callback} instead of the full signature; {@code eventToString} is
@@ -17,20 +17,21 @@ import javax.swing.table.AbstractTableModel;
  */
 public final class LogTableModel extends AbstractTableModel {
 
-    public static final int COL_EVENT_TIME = 0;
-    public static final int COL_LOG_TIME = 1;
-    public static final int COL_GROUPING = 2;
-    public static final int COL_EVENT = 3;
-    public static final int COL_CALLBACK = 4;
-    public static final int COL_EVENT_TO_STRING = 5;
-    public static final int COL_THREAD = 6;
-    public static final int COL_NODE_LOGS = 7;
-    public static final int COL_END_TIME = 8;
+    public static final int COL_RECORD_INDEX = 0;
+    public static final int COL_EVENT_TIME = 1;
+    public static final int COL_LOG_TIME = 2;
+    public static final int COL_GROUPING = 3;
+    public static final int COL_EVENT = 4;
+    public static final int COL_CALLBACK = 5;
+    public static final int COL_EVENT_TO_STRING = 6;
+    public static final int COL_THREAD = 7;
+    public static final int COL_NODE_LOGS = 8;
+    public static final int COL_END_TIME = 9;
 
     private static final String EXPORT_FN = "ExportFunctionAuditEvent";
 
     private static final String[] COLS = {
-            "eventTime", "logTime", "groupingId", "event", "callback", "eventToString", "thread", "nodeLogs", "endTime"
+            "recordIndex", "eventTime", "logTime", "groupingId", "event", "callback", "eventToString", "thread", "nodeLogs", "endTime"
     };
 
     /** Column names in model order (for the show/hide menu). */
@@ -64,7 +65,7 @@ public final class LogTableModel extends AbstractTableModel {
     public Class<?> getColumnClass(int c) {
         return switch (c) {
             case COL_EVENT_TIME, COL_LOG_TIME, COL_END_TIME -> Long.class;
-            case COL_NODE_LOGS -> Integer.class;
+            case COL_RECORD_INDEX, COL_NODE_LOGS -> Integer.class;
             default -> String.class;
         };
     }
@@ -72,6 +73,7 @@ public final class LogTableModel extends AbstractTableModel {
     @Override
     public Object getValueAt(int row, int col) {
         return switch (col) {
+            case COL_RECORD_INDEX -> row;
             case COL_EVENT_TIME -> index.eventTime(row);
             case COL_LOG_TIME -> index.logTime(row);
             case COL_GROUPING -> index.groupingId(row);

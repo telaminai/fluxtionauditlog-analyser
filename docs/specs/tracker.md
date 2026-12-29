@@ -370,6 +370,13 @@ hosted half, M67, M33.6, the Mongoose audit format phases 2–3, M34.4/.5 and th
 
 ## Views and investigation
 
+### Release follow-ups — owner decision, 2026-12-29
+Only record identity is included in 1.43.0. The following are deferred to the next version; estimates include regression checks and are active engineering time.
+- [VIEW-AXIS] ☐ Replay chart axis: explicit record-index/event-time choice, retaining log-time by default; settle missing event-time and external-series behaviour first (2–4 days).
+- [VIEW-SWITCH] ☐ Confirm before a project switch closes an investigation; Cancel retains it, and compose with existing offers. Decide whether to offer Keep log (1–3 days).
+- [VIEW-VALUE] ☐ Spotlight one parsed value with explicit repeated invocation/key occurrence (1–2 days).
+- [VIEW-PICTURE] ☐ Keep callouts clear of neighbouring evidence rows; add Reports/detail picture scopes (1–2 days, scopes alone about half a day).
+
 ### M64 · Spotlight — shipped ([spec](completed/spec-spotlight.md))
 - [M64.13] ☐ Menu-target follow-ups from the M64.11 review — M74 made Ask labels depend on the assistant in force (documented; stable ids not given).
 

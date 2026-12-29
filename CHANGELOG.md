@@ -6,6 +6,10 @@ Add a line under **[Unreleased]** with every user-visible change; the release wo
 
 ## [Unreleased]
 
+### Added
+
+- The Records table shows the original, zero-based `recordIndex`, matching the API. Topology names the same record after filtering or sorting; its separate position and step counts are labelled as such.
+
 ### Changed
 
 - Use Fluxtion runtime 1.2.0 and compiler 1.1.0; compiler sign-in instructions name Maven plugin 1.3.5.

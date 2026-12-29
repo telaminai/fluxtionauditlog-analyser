@@ -340,7 +340,7 @@ public final class LogTablePanel extends JPanel {
     }
 
     private void sizeColumns() {
-        int[] widths = {160, 160, 90, 150, 170, 380, 150, 110, 160};
+        int[] widths = {95, 160, 160, 90, 150, 170, 380, 150, 110, 160};
         for (int i = 0; i < widths.length && i < table.getColumnCount(); i++) {
             table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
         }

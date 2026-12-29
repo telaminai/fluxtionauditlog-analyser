@@ -37,6 +37,9 @@ public final class StepCursor {
 
         /** The record at {@code index} in filtered order. */
         LogRecord record(int index);
+
+        /** Original zero-based log index, or -1 when this view cannot establish it. */
+        default int originalRecordIndex(int viewIndex) { return -1; }
     }
 
     /** Position within a record: {@link #ENTRY} is "in this cycle, before its first row". */

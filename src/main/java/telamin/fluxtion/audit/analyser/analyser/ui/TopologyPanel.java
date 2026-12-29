@@ -2198,14 +2198,16 @@ public final class TopologyPanel extends JPanel {
     }
 
     /**
-     * The compact position: {@code event 8 / 10 · step 2 / 5}. Deliberately terse — the full, regime-aware
+     * The original record identity plus the view position: {@code recordIndex 7 · position 2 / 10 · step 2 / 5}. Deliberately terse — the full, regime-aware
      * wording ("row 2 / 5 (logged nodes)") stays in the status line, where there is room to say what a row
      * means. Shortening it here and leaving it long there would be two claims about the same thing.
      */
     private String headerText(int records) {
         StringBuilder sb = new StringBuilder();
+        int original = recordSource == null ? -1 : recordSource.originalRecordIndex(cursor.recordIndex());
+        if (original >= 0) sb.append("recordIndex ").append(original).append("  ·  ");
         if (records > 1) {
-            sb.append("event ").append(cursor.recordIndex() + 1).append(" / ").append(records).append("  ·  ");
+            sb.append("position ").append(cursor.recordIndex() + 1).append(" / ").append(records).append("  ·  ");
         }
         int rows = cursor.rowCount();
         if (cursor.atEntry()) {

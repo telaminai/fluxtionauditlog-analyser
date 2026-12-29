@@ -16,7 +16,7 @@ class LogTableModelTest {
     @Test
     void columnsAndRowCount() {
         LogTableModel m = model();
-        assertEquals(9, m.getColumnCount());
+        assertEquals(10, m.getColumnCount());
         assertEquals("eventTime", m.getColumnName(LogTableModel.COL_EVENT_TIME));
         assertEquals("callback", m.getColumnName(LogTableModel.COL_CALLBACK));
         assertEquals("eventToString", m.getColumnName(LogTableModel.COL_EVENT_TO_STRING));
