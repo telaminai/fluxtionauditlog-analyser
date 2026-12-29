@@ -1,6 +1,8 @@
 # Fluxtion — orientation for AI authoring
 
-You are writing or modifying Fluxtion code. Read this once at session start; treat it as load-bearing project context. Everything else is a pointer.
+Orientation for writing or modifying Fluxtion code: the core model, the authoring surfaces, compile shapes and common errors. Everything else is a pointer.
+
+Full site text: https://telaminai.github.io/fluxtion/claude-full.txt (579,344 bytes).
 
 This file is the canonical author-orientation document maintained by Telamin AI. It is intentionally written for an LLM cold-start — the structure is symptom-organised so you can scan it.
 
@@ -10,34 +12,37 @@ This file is the canonical author-orientation document maintained by Telamin AI.
 Current runtime, builder-api, builder, BOM and starter releases are published to the Fluxtion public repository, https://repo.repsy.io/mvn/fluxtion/fluxtion-public - declare it. Maven Central has only an outdated 1.0.9 runtime and builder and no BOM; the `fluxtion-maven-plugin` is published to Maven Central.
 <!-- /fluxtion:repository-note -->
 
-- BOM `com.telamin.fluxtion:fluxtion-bom:1.0.90`, builder `com.telamin.fluxtion:fluxtion-builder:1.0.90`, runtime `com.telamin.fluxtion:fluxtion-runtime:1.1.4`.
-- JBang: `//REPOS mavencentral,fluxtion=https://repo.repsy.io/mvn/fluxtion/fluxtion-public` then `//DEPS com.telamin.fluxtion:fluxtion-builder:1.0.90`.
+- BOM `com.telamin.fluxtion:fluxtion-bom:1.1.1`, builder `com.telamin.fluxtion:fluxtion-builder:1.1.0`, runtime `com.telamin.fluxtion:fluxtion-runtime:1.2.0`.
+- JBang: `//REPOS mavencentral,fluxtion=https://repo.repsy.io/mvn/fluxtion/fluxtion-public` then `//DEPS com.telamin.fluxtion:fluxtion-builder:1.1.0`.
 
 <!-- fluxtion:remote-build-note - generated from mkdocs.yml extra: by scripts/check-doc-versions.py --write; edit there -->
-**Generation is remote.** Building a graph (DataFlowBuilder...build(), interpret(), Fluxtion.compile* / compileAot or the fluxtion-maven-plugin) sends the graph model - not your source files - to the hosted Fluxtion compiler, and needs a compiler sign-in. Sign in once with mvn com.telamin.fluxtion:fluxtion-maven-plugin:login and approve in your browser; Maven, Gradle, JBang and a plain main then find the saved sign-in. In CI, set FLUXTION_API_TOKEN. Without a sign-in, a build that must generate stops before sending anything (FLX-1023). A generated processor runs with fluxtion-runtime alone and makes no network call. How to sign in: [Sign in to the compiler](https://telaminai.github.io/fluxtion/home/quickstart-aot/#1-sign-in-to-the-compiler).
+**Generation is remote.** Building a graph (DataFlowBuilder...build(), interpret(), Fluxtion.compile* / compileAot or the fluxtion-maven-plugin) uses the hosted Fluxtion compiler under your own compiler sign-in; the published builder has no local generator. It sends the graph model, including node configuration values, but not your source files or event data. Sign in once with mvn com.telamin.fluxtion:fluxtion-maven-plugin:login and approve in your browser; Maven, Gradle, JBang and a plain main then find the saved sign-in. In CI, set FLUXTION_API_TOKEN. Without a sign-in, a build that must generate stops before sending anything (FLX-1023). A generated processor runs with fluxtion-runtime alone and makes no network call. How to sign in: [Sign in to the compiler](https://telaminai.github.io/fluxtion/build/sign-in/).
+
+**First build:** The Java-authoring starter ships the processor generated from its example graph, so a download builds and runs without sign-in. Changing the graph regenerates the processor on the hosted Fluxtion compiler, which needs a one-time compiler sign-in that the user approves in a browser: mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login prints a link and a code to approve, then waits. Without a sign-in that build stops before sending anything, with FLX-1022 (FLX-1023 for a direct DataFlowBuilder build). Other templates and -DskipFluxtion do not avoid this: every Fluxtion graph is generated on the hosted compiler at least once, the embedded starter builds its graph there at every start, and -DskipFluxtion skips generation, leaving no processor for a changed graph.
 <!-- /fluxtion:remote-build-note -->
 
 Node configuration is sent: configured node instance field values, private fields included, travel as Java expressions (static, transient, synthetic and author-excluded fields are not captured - not a secrecy guarantee). Never put credentials in node fields; supply them at runtime with `registerService(new Service<>(...))` + `@ServiceRegistered`, or `injectInstance(...)`. What is and is not sent: https://github.com/telaminai/fluxtion#cloud-generation-and-your-compiler-sign-in
 
-- Starter project (zip): https://fluxtion-playground.dev/start/scaffold?template=fluxtion-embedded
+- Starter to build an application (zip): https://fluxtion-playground.dev/start/scaffold?template=java-authoring - the blank Java project: a Maven project with an empty graph to author in plain Java, whose processor runs in Mongoose (https://telaminai.github.io/mongoose/), the event server that supplies feeds, sinks, threads and admin. Download: `curl -L -o java-authoring.zip "https://fluxtion-playground.dev/start/scaffold?template=java-authoring" && unzip java-authoring.zip` (unpacks to `java-authoring/`; optional group, artifact and basePackage parameters name the project). The JBang quickstarts in the docs run single-file examples to explore the API; an application starts from this starter.
+- Embedded starter (zip), only to embed a processor in your own JVM application: https://fluxtion-playground.dev/start/scaffold?template=fluxtion-embedded - its main interprets the graph at startup, so it builds the graph on the hosted compiler every time it starts.
 
 ## The mental model in 60 seconds
 
-Fluxtion is a **compile-time event-graph compiler** for Java. You author plain Java classes that hold state and react to events; Fluxtion statically analyses the dependency graph and generates a flat dispatch tree. There is **no scheduler, no thread pool, no async runtime** — events flow through compile-time-determined dispatch order, deterministically, with zero allocation in the hot path.
+Fluxtion is a **compile-time event-graph compiler** for Java. You author plain Java classes that hold state and react to events; Fluxtion statically analyses the dependency graph and generates a flat dispatch tree. There is **no scheduler, no thread pool, no async runtime** — events flow through compile-time-determined dispatch order, in the order the published rules give: https://telaminai.github.io/fluxtion/rules/
 
 The graph is declared by **constructor reference passing**: `new Sigmoid(linear)` means "Sigmoid depends on linear's output." Fluxtion topo-sorts those references at compile time and emits the dispatch table. The graph IS the constructor wiring.
 
 Three properties fall out of this model and are why people use Fluxtion:
 
-1. **Deterministic per-event dispatch.** Same input → byte-identical output, every run.
-2. **Audit + replay as primitives.** Every node activation is captured; replays reproduce exactly.
-3. **Microsecond-bounded latency.** No scheduler, no allocation, single-threaded by design.
+1. **Deterministic dispatch.** The same processor, starting state and events, delivered one at a time in the same order, make the same calls. Your own code must do its part: no clocks, random numbers, shared mutable state or threads of its own.
+2. **Audit and replay.** Switch on `addEventAudit` to enable event auditing. Record emission and the values and method calls captured depend on the configured levels and invocation tracing. Replay needs the same processor, starting state and events, and recorded values for anything read from outside.
+3. **Direct calls.** The generated Java calls your components directly on the calling thread, with no scheduler. Measure latency and allocation in your own application.
 
 If you internalise nothing else, internalise this: **you write nodes, the compiler wires them.** Reason locally per node. Let the framework handle the global topology. This division is why Fluxtion fits AI authoring — your context window only has to hold one node at a time.
 
 ## You author at the logical level — the compiler enforces the runtime guarantees
 
-This is the most important framing for AI-authored Fluxtion code, and it's the structural reason the determinism / audit / replay properties survive being written by an LLM.
+This is the most important framing for AI-authored Fluxtion code: the order of the calls comes from the compiler, not from the code you write.
 
 You — the LLM — operate at the **logical level**. You declare:
 
@@ -52,17 +57,15 @@ Fluxtion's compiler then takes your specification and produces the **runtime beh
 
 - A flat dispatch tree in topological order.
 - Compile-time-determined event propagation with no scheduler.
-- Per-event audit records derived from the topology, not hand-written.
-- Byte-equal replay across runs because dispatch order is structural, not stochastic.
-- Compile-time reachability that proves which nodes a given event can reach.
+- Per-event audit records, when audit is switched on; the values come from what your nodes log.
+- The same dispatch on replay, under the conditions above.
+- Compile-time analysis of which nodes an event can reach.
 
-The split is load-bearing: **you cannot introduce non-determinism by being a wrong or careless author.** If you try to spawn a thread inside a node, the rule below ("Single-threaded by design") rejects it. If you try to mutate state from outside the graph, audit/replay structurally breaks. If you try to bypass `@OnTrigger` propagation with a direct method call, you lose dispatch ordering and the compiler-enforced topo-sort no longer applies — but the generated processor still won't dispatch your bypassed call. The compiler is the safety boundary; you operate inside it.
+**The compiler decides the order; it doesn't check your node code.** It won't stop you from starting a thread, reading the clock, changing state from outside or calling another node directly. Each of those can break the order, the audit or a replay, so don't do them. Test behaviour against expected results.
 
-This is why the framework is appropriate for regulated, safety-critical, and AI-authored deployments. The author (human or LLM) writes intent; the compiler guarantees behaviour. The two concerns are separated by the source-gen step — and the source-gen step doesn't trust the author. It enforces.
+The practical consequence: spend your effort on the logic of each node, on the relationships, and on tests with explicit expected results. Leave the order of the calls to the compiler.
 
-The practical consequence for you: **stop worrying about whether your code is "deterministic enough" or "safe enough." Worry about whether your specification is correct.** Write nodes that say what they mean. Compose them via constructor reference. Annotate triggers and audit fields. Let the compiler do the rest. If a property holds at the spec level (e.g. *"this tool only fires when policy gate allows"*), the compiled processor satisfies it by construction — not as a runtime convention, but as a structural guarantee.
-
-If a Fluxtion-level error tells you the spec is wrong (an annotation missing, a reference unresolvable, a non-renderable field), fix the spec. The compiler is telling you it cannot make the runtime guarantee for what you wrote — that's exactly the kind of feedback you want.
+If a Fluxtion-level error tells you the spec is wrong (an annotation missing, a reference unresolvable, a non-renderable field), fix the spec. The compiler is telling you it cannot generate a processor from what you wrote — that's exactly the kind of feedback you want.
 
 ## The authoring surfaces
 
@@ -97,6 +100,15 @@ DataFlow flow = Fluxtion.compileDispatcher(c -> c.addNode(myNode));
 ```
 
 In tests, default to `compileDispatcher`. In production, default to `compile + addNode(name) + getNodeById` if you need monitoring; `compile + addNode(node)` if you don't.
+
+## Writing audit records from a node
+
+`cfg.addEventAudit(...)` adds the `EventLogManager`. With tracing off, a successful event that logs no admitted
+values may emit no record. A node logs by extending `EventLogNode` (it gets a protected `auditLog` field) or by implementing
+`EventLogSource`, whose `setLogger(EventLogger)` the manager calls at `init()`; before that the logger discards
+writes. Write key/value pairs in handlers and triggers: `auditLog.info("symbol", order.symbol()).debug("calc", "x")`.
+Read the records with `flow.setAuditLogProcessor(record -> ...)`. The full contract, levels and output format are in
+`https://telaminai.github.io/fluxtion/observe/audit/`.
 
 ## Build-time generation — `FluxtionGraphBuilder`
 
@@ -139,8 +151,9 @@ These will save you 80% of cold-start iterations.
    - an explicit `reset()` method called after `init()` (clearest in tests).
 3. **Source-gen IS serialisation.** Fluxtion reflects over every node's fields and emits a generated processor that reconstructs them via constructor calls and field assignments. Once you grok this, every gotcha below is obvious — they're all "this field doesn't render as a Java literal" or "this constructor binding is ambiguous."
 4. **Single-threaded by design.** Do not introduce executors, threads, or async APIs inside nodes. Concurrency breaks the determinism guarantee.
-5. **Mutate state through events, not from outside.** External mutation breaks audit/replay. When host code must act on nodes directly (an operator/admin command), wrap it: `processor.runInEventCycle(auditContext, () -> ...)` (runtime 1.1.0+) runs it as one audited event cycle. Events the action raises are queued and dispatched after it as their own cycles, `auditContext` is dispatched to no node, and an `Event` context supplies its own event time. It is not re-entrant (it throws inside a cycle), it runs on the processor's thread, and the interface default throws `UnsupportedOperationException` on processors that predate it. See `runtime/run-in-event-cycle.md`.
-6. **A node that throws does not wedge the processor.** The exception reaches the caller unchanged (the interpreter may wrap it, with the node's exception as the cause); the in-cycle flag is cleared in a `finally` at every boundary (`onEvent`, typed entry points, exported services, lifecycle, `runInEventCycle`), so the next call dispatches normally. The rest of the failed cycle is not completed, and what it queued (re-entrant events, callbacks) is discarded, never dispatched later. Catch inside the node if the cycle must go on. Queued callback payloads are discarded too; node state is not rolled back; buffered batches, `triggerCalculation` and `runInEventCycle` drains follow the same policy. Discarding needs runtime 1.1.3+ for newly generated code, and old generated processors must be regenerated. See `runtime/failed-event-cycles.md`.
+5. **Mutate state through events, not from outside.** External mutation breaks audit/replay. When host code must act on nodes directly (an operator/admin command), wrap it: `processor.runInEventCycle(auditContext, () -> ...)` (runtime 1.1.0+) runs it as one audited event cycle. Events the action raises are queued and dispatched after it as their own cycles, `auditContext` is dispatched to no node, and an `Event` context supplies its own event time. If the action throws, the cycle still closes as a completed one (its `@AfterEvent` methods run, no `@AfterFailedEvent`), what it raised is dropped, and the caller gets the action's exception. It is not re-entrant (it throws inside a cycle), it runs on the processor's thread, and the interface default throws `UnsupportedOperationException` on processors that predate it. See `https://telaminai.github.io/fluxtion/run/events/`.
+6. **A node that throws does not wedge the processor.** The exception reaches the caller unchanged (in interpreted processors too, from compiler 1.1.0; before, the interpreter wrapped it, with the node's exception as the cause); the in-cycle flag is cleared in a `finally` at every boundary (`onEvent`, typed entry points, exported services, lifecycle, `runInEventCycle`), so the next call dispatches normally. The rest of the failed cycle is not completed: `@AfterFailedEvent` methods run instead of `@AfterEvent`, and what it queued (re-entrant events, callbacks) is discarded, never dispatched later. One exception: a `stop()` a node asked for during the failed event still runs, after the failed event is closed and before the caller gets the exception. Catch inside the node if the cycle must go on. Queued callback payloads are discarded too; node state is not rolled back; buffered batches, `triggerCalculation` and `runInEventCycle` drains follow the same policy. Discarding needs runtime 1.1.3+ for newly generated code, and old generated processors must be regenerated. See `https://telaminai.github.io/fluxtion/rules/`.
+7. **How one event runs**, in order, with a run example for each rule (handlers then triggers, parents first; `true`, `false` and `void`; `@OnParentUpdate`; `@AfterTrigger`, which runs on every node that ran, whatever it answered, unless its mode says otherwise; `@AfterEvent`; raised events; exported services; buffered events; a node that throws): see `https://telaminai.github.io/fluxtion/rules/`.
 
 ## Source-gen annotation triage
 
@@ -199,9 +212,7 @@ DataFlowBuilder
 
 If you genuinely need lambda capture, move the consumer outside the compile boundary via `.sink("name")` + `flow.addSink("name", lambdaWithCapture)` after compile (sink callbacks register at runtime, not source-gen'd — but they fire externally to the graph dispatch, so downstream nodes won't see the effect).
 
-**Note:** this rule **inverts** for the runtime-only `DataFlowBuilder...build()` path — there, lambdas are required because no source-gen runs and bound method refs trip CheerpJ's invokedynamic resolution. The right shape depends on the compile API:
-- `Fluxtion.compile(cfg -> ...)` (AOT source-gen) → method refs yes, captured lambdas no.
-- `.build()` (runtime DSL) → lambdas yes, bound method refs no.
+**Browser playground only (CheerpJ):** use lambdas for the `DataFlowBuilder...build()` path where bound method references trip CheerpJ's invokedynamic resolution. `.build()` uses the hosted compiler too; it is not a way to avoid generation. This browser-specific advice is not a rule for an ordinary JVM.
 
 ### Symptom: `constructor should be pre-generated`
 
@@ -211,7 +222,7 @@ You hand-constructed a `SinkPublisher` (or another DSL-internal output node) as 
 
 ## Conditional dispatch — `@OnTrigger(dirty)`
 
-`@OnTrigger` (default `dirty = true`) fires when an upstream node signalled a change. `@OnTrigger(dirty = false)` fires on the **inverse** — when the upstream event-handler returned `false`. That is the **dirty/else branch**: wire two nodes to the same parent, and the parent's boolean routes the event to exactly one of them — the `true` path runs its (default `dirty=true`) children, the `false` path runs its `dirty=false` child. It expresses an in-graph branch with no hand-written `if`, and the branch is visible in the generated dispatcher (which is what makes it auditable and replayable).
+`@OnTrigger` (default `dirty = true`) fires when an upstream node signalled a change. `@OnTrigger(dirty = false)` fires on the **inverse** — when an upstream node ran and returned `false`. That is the **dirty/else branch**: wire two nodes to the same parent, and the parent's boolean routes the event to exactly one of them — the `true` path runs its (default `dirty=true`) children, the `false` path runs its `dirty=false` child. It expresses an in-graph branch with no hand-written `if`, and the branch is visible in the generated dispatcher (which is what makes it auditable and replayable). One node may hold both kinds: each trigger method follows its own condition, and the node's answer is the OR of the triggers that ran.
 
 ```java
 @OnEventHandler public boolean onPayment(Payment p) { return approved(p); }  // true=approve, false=decline
@@ -221,7 +232,7 @@ You hand-constructed a `SinkPublisher` (or another DSL-internal output node) as 
 
 ## Bridging DSL flows into imperative `@OnTrigger` nodes
 
-A node only propagates change to its dependents if it has at least one trigger annotation (`@OnEventHandler`, `@OnTrigger`, `@AfterEvent`). A plain POJO registered via `cfg.addNode(...)` has no triggering semantics — downstream nodes that depend on it never fire even though the dependency looks structurally correct.
+A node only propagates change to its dependents if it has a method that answers for it: an `@OnEventHandler`, an `@OnTrigger` or an exported service method. `@AfterEvent` does not propagate: a child of a node that has only `@AfterEvent` never runs. A plain POJO registered via `cfg.addNode(...)` has no triggering semantics — downstream nodes that depend on it never fire even though the dependency looks structurally correct.
 
 **Wrong shape** (POJO setter target — silently does nothing useful):
 ```java
@@ -281,25 +292,24 @@ The node imports only the **interface**; production wires a real impl, tests wir
 
 A node implements an interface and marks the `implements` clause with `@ExportService`. The host retrieves the handle and calls it like any Java reference; each call dispatches as an event through the flow.
 
-**Critical constraint: methods on an `@ExportService` interface MUST return `void`.** Fluxtion's source-generator wraps each method with audit-before / audit-after dispatch and discards return values. Non-void methods fail compilation:
+**Constraint: a method on an `@ExportService` interface returns `void` or `boolean`.** A `void` method counts as a change, so the node's dependants run after it; a `boolean` method decides, as a handler does (`false` stops the change). Any other return type is refused at build time (FLX-1002), in every mode:
 
 ```
-error: positionFor(String) cannot implement positionFor(String) in OrderEntry
-       return type void is not compatible with int
+Exported service method '...Counts.count' returns int - an exported method must return void, or boolean to control propagation
 ```
 
-So exported methods are **typed command surfaces** (writes IN), not query surfaces (reads OUT).
+So exported methods are **typed command surfaces** (writes IN), not query surfaces (reads OUT). Calling the processor's own exported service from inside one of its own events is refused at run time (`IllegalStateException`); raise an event from the node instead.
 
 ```java
 public interface OrderEntry {
-    void submitBuy(String symbol, int qty);   // void ✓
-    void submitSell(String symbol, int qty);  // void ✓
-    // int positionFor(String s);             // NON-VOID ✗ — compile error
+    void submitBuy(String symbol, int qty);        // void: a change
+    boolean submitSell(String symbol, int qty);    // boolean: true propagates, false does not
+    // int positionFor(String s);                  // refused at build time (FLX-1002)
 }
 
 public class PositionTracker implements @ExportService OrderEntry {
     @Override public void submitBuy(String symbol, int qty)  { /* mutate state */ }
-    @Override public void submitSell(String symbol, int qty) { /* mutate state */ }
+    @Override public boolean submitSell(String symbol, int qty) { /* mutate state */ return qty > 0; }
 }
 
 // host:
@@ -365,7 +375,7 @@ public void setThreshold(double t) { this.threshold = t; }
 
 - **`CloneableDataFlow.newInstance()` on a DSL-containing topology fails** with `ClassCastException` inside `LambdaReflection.serialized()` when `FilterFlowFunction` (or any DSL operator) re-binds its method reference. CheerpJ's serialised-lambda path doesn't round-trip on the second instantiation.
 
-  These two constraints combine: you can't compile twice, and you can't `newInstance()` a DSL topology either. **The only viable replay-equivalence shape under CheerpJ is single compile + single instance + multiple event passes through the same instance.** This works because Fluxtion agents are per-event stateless when there's no cross-event aggregation — running the same event sequence through the same instance multiple times produces byte-identical audit records (modulo clock fields).
+  These two constraints combine: you can't compile twice, and you can't `newInstance()` a DSL topology either. **The only viable replay-equivalence shape under CheerpJ is single compile + single instance + multiple event passes through the same instance.** When no node keeps state between events, running the same events through the same instance gives the same audit records apart from clock fields.
 
 ```java
 private static volatile DataFlow sharedFlow;
@@ -401,7 +411,7 @@ The fastest feedback loop is a single jbang file — no Maven project. Works for
 
 **Every** Fluxtion graph build runs topology inference in the GENERATOR — `Fluxtion.compile` / `compileAot`,
 `DataFlowBuilder....build()`, AND `interpret` all use it. By default that's the **cloud service**, which needs a
-compiler sign-in. One sign-in per machine: `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login` (approve in
+compiler sign-in. One sign-in per machine: `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login` (approve in
 the browser), after which Maven, Gradle, JBang and a plain `main` find the saved sign-in with no flags
 (fluxtion-builder 1.0.90+). CI: set `FLUXTION_API_TOKEN`; `FLUXTION_COMPILER_URL` only for a compiler other than the
 managed https://compiler.fluxtion-playground.dev. No sign-in: a build that must generate stops before sending anything with FLX-1023
@@ -414,7 +424,7 @@ Imperative / AOT, one file (the supported shape — match it):
 
 ```java
 //REPOS central=https://repo1.maven.org/maven2,fluxtion=https://repo.repsy.io/mvn/fluxtion/fluxtion-public
-//DEPS com.telamin.fluxtion:fluxtion-builder:1.0.90
+//DEPS com.telamin.fluxtion:fluxtion-builder:1.1.0
 //JAVA 21
 package demo;                                          // a NAMED package — required
 import com.telamin.fluxtion.Fluxtion;
@@ -454,7 +464,7 @@ Pattern-to-directory hints:
 - Imperative `@OnEventHandler` / `@OnTrigger` nodes: `compiler/imperative/...`
 - AOT-compiled processors: `compiler/aot-compiler/...`
 - Spring XML topology authoring: `compiler/spring/...` — and to *design a Spring app by conversation → XML → starter
-  skeleton*, see `docs/spring-authoring.md` (pointer to the `fluxtion-web` project-starter authoring docs)
+  skeleton*, see `https://telaminai.github.io/fluxtion/build/spring/` (pointer to the `fluxtion-web` project-starter authoring docs)
 - ML inference (model graph as Fluxtion graph): `compiler/ml-inference/...`
 - Audit log emission and replay: any example using `EventLogManager` or `[FLUXTION_AUDIT]` markers
 - JUnit 5 testing: any `*Test.java` under `compiler/`; use `compileDispatcher` for live binding
@@ -465,8 +475,8 @@ If unsure which example matches your pattern, fetch the repo's top-level README 
 
 1. **Read the error message carefully.** Fluxtion's compile errors are written to be directive — "use @AssignToField" tells you exactly what to do. Don't pattern-match against generic Java exception advice.
 2. **Match the shape of the closest fluxtion-examples sample.** Don't invent topology if a precedent exists.
-3. **Troubleshooting index** (symptom-organised, every gotcha with a fix): https://telaminai.github.io/fluxtion/troubleshooting/troubleshooting_index/
-4. **How-to guides** (replay, ML inference, monitoring, integrations): https://telaminai.github.io/fluxtion/how-to/
+3. **Troubleshooting index** (symptom-organised, every gotcha with a fix): https://telaminai.github.io/fluxtion/troubleshooting/
+4. **How-to guides** (replay, ML inference, monitoring, integrations): https://telaminai.github.io/fluxtion/build/
 5. **Concepts** (event-oriented programming, execution inference, why Fluxtion is structurally different): https://telaminai.github.io/fluxtion/
 
 ## Anti-patterns
@@ -494,8 +504,8 @@ You don't need to track this consciously, but it's why the iteration cycle is sh
 
 - **Local reasoning per node.** Each node is ~30 lines: a few fields, a constructor naming its upstreams, one `@OnTrigger` body. You write it without holding the topology in context.
 - **The compiler does global reasoning.** Topo-sort, dispatch order, change propagation — all compile-time. You don't need to.
-- **No scheduler, no async, no thread bugs.** The framework prevents the failure modes that LLM-authored code is most prone to.
+- **No scheduler to reason about.** One event is finished before the next begins, on the thread that delivered it.
 - **Errors are directive.** "Use @AssignToField" tells you the next move. You converge fast.
 - **Open-set operators.** Any Java method is a candidate operator. The "library" you're authoring against is the JDK plus your domain code, not a finite framework API.
 
-Trust the architecture. Reason locally. Let the compiler handle wiring. The framework actively prevents the bugs you'd otherwise write.
+Trust the architecture. Reason locally. Let the compiler handle wiring.

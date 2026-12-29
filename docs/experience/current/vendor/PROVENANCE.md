@@ -9,7 +9,7 @@ does to authoring cost, which is impossible against a live URL.
 | `fluxtion-claude.txt` | `https://raw.githubusercontent.com/telaminai/fluxtion/main/docs/claude.txt` |
 | `fluxtion-golden-path.md` | `https://fluxtion-playground.dev/fluxtion-golden-path.md` |
 
-`fluxtion-claude.txt` refreshed from upstream commit `187991e4e1cb5d1d918e6cc6e6e4bab5caf85800` on 2026-11-07 for compiler sign-in guidance.
+`fluxtion-claude.txt` refreshed from upstream documentation commit `23b943dd` on 2026-12-29: the short authoring guide, 38,659 bytes, SHA-256 `e8ac1a6e09920fea791d6951d3fde0695ca706462d5cf29891b657ab24f44030`. The pinned source, public main source and published Pages copy were byte-identical when checked. Earlier experiment transcripts are unchanged.
 `fluxtion-golden-path.md` fetched 2026-09-01. Swept clean of the four terms before committing.
 
 **Why this exists at all.** Rounds 7–15 seeded agents with a hand-written local `CLAUDE.md` and never
