@@ -8324,15 +8324,26 @@ public final class MainFrame extends JFrame {
      * tolerant catch is the belt for anything else that vanishes under a live directory.
      */
     private static List<Path> bundlesUnder(Path dir) {
+        return bundlesUnder(dir, null); // human discovery retains the person's chosen directory
+    }
+
+    private static boolean bundlePathWithin(Path path, Path root) {
+        try { return root == null || path.toRealPath().startsWith(root); }
+        catch (java.io.IOException | SecurityException missing) { return false; }
+    }
+
+    private static List<Path> bundlesUnder(Path dir, Path root) {
         List<Path> found = new java.util.ArrayList<>();
         try (var top = Files.list(dir)) {
             for (Path p : top.sorted().toList()) {
                 if (p.getFileName().toString().startsWith(".capture-")) continue;
+                if (!bundlePathWithin(p, root)) continue;
                 if (p.getFileName().toString().endsWith(".fexp") && Files.isRegularFile(p)) {
                     found.add(p);
                 } else if (Files.isDirectory(p)) {
                     try (var inner = Files.list(p)) {
                         inner.filter(f -> f.getFileName().toString().endsWith(".fexp"))
+                                .filter(f -> bundlePathWithin(f, root))
                                 .filter(Files::isRegularFile).sorted().forEach(found::add);
                     }
                 }
@@ -8341,6 +8352,33 @@ public final class MainFrame extends JFrame {
             return found;                 // what was found so far, never an exception on the event thread
         }
         return found;
+    }
+
+    /** List only the open project's effective exchange directory, never the machine fallback. */
+    private void bundlesInProject(Map<String, Object> bundles) {
+        if (!project.hasProject()) return;
+        var exchange = telamin.fluxtion.audit.analyser.analyser.config.ExchangeDir.of(config);
+        if (!exchange.fromProject()) return;
+        Path root;
+        try { root = telamin.fluxtion.audit.analyser.analyser.config.ExchangeDir.projectRoot(config).toRealPath(); }
+        catch (java.io.IOException | SecurityException unavailable) { return; }
+        Path dir = projectBundleDir();
+        if (dir == null) return;
+        bundles.put("inProjectDir", dir.toString());
+        bundles.put("inProjectDirTier", "project");
+        List<Map<String, Object>> found = new java.util.ArrayList<>();
+        for (Path f : bundlesUnder(dir, root)) {
+            Map<String, Object> one = new java.util.LinkedHashMap<>();
+            one.put("path", f.toString());
+            one.put("name", dir.relativize(f).toString());
+            try { one.put("bytes", Files.size(f)); }
+            catch (java.io.IOException ignored) { /* a concurrent removal omits its size */ }
+            found.add(one);
+        }
+        bundles.put("inProject", found);
+        bundles.put("inProjectNote", "Every .fexp in this project's exchange directory and one level below, "
+                + "excluding capture working folders. Open one with open {bundle}; its identity and notes "
+                + "then appear in project.bundle.");
     }
 
     /** Re-render the start page's two recent lists from config — the one place that does it. */
@@ -11516,6 +11554,7 @@ public final class MainFrame extends JFrame {
                 Map<String, Object> bundles = new java.util.LinkedHashMap<>();
                 bundles.put("recent", List.of());
                 bundles.put("inProject", List.of());
+                bundlesInProject(bundles);
                 bundles.put("note", "Bundle history stays on the start page. An opened bundle appears in project.bundle.");
                 out.put("bundles", bundles);
             }

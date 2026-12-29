@@ -23,6 +23,8 @@ a script calls it directly ([Scripts and CI over REST](../diagnose/rest-automati
 What an outside client can then do is the same verbs a person has, under the same switches: file exchange, project
 creation ([Security model ▸ What an assistant can do](security.md#what-an-assistant-can-do-through-the-analyser)).
 
+When no project is open, a connected assistant can see the names of reports, walks and processor definitions saved in your own settings; opening a project limits those lists to that project.
+
 ## Turn it on, and off
 
 Turning it on asks first, from every door below, with **Cancel** as the default; turning it off is one click and

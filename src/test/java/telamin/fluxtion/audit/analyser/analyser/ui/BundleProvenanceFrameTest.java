@@ -106,7 +106,7 @@ class BundleProvenanceFrameTest {
     @DisplayName("#73: an opened bundle joins a recents list that says what it is, and reopens from it")
     void anOpenedBundleIsDiscoverableAfterwards(@TempDir Path tmp) throws Exception {
         assumeFalse(GraphicsEnvironment.isHeadless());
-        try (var f = shown(tmp)) {
+        try (var f = new AsyncOpenInterleavingFrameTest.Frame(tmp)) {
             Path dir = exchange(f, tmp);
             openLog(f, EvidenceCaptureFrameTest.DEMO_LOG);
             onEdt(() -> render(f.ex, "report", Map.of("bundle",
@@ -129,12 +129,16 @@ class BundleProvenanceFrameTest {
                     render(f.ex, "context", Map.of("sections", List.of("project"))).get("context"));
             @SuppressWarnings("unchecked")
             var bundles = (Map<String, Object>) ctx.get("bundles");
-            assertNotNull(bundles, "recentsArePublishedForDiscovery");
+            assertNotNull(bundles, "bundleDiscoveryHasAnExplicitPrivacyBoundary");
             @SuppressWarnings("unchecked")
             var recent = (List<Map<String, Object>>) bundles.get("recent");
-            assertEquals(fexp.toString(), recent.getFirst().get("path"));
-            assertEquals(Boolean.TRUE, recent.getFirst().get("present"));
-            assertEquals("DEMO what the sender said this is", recent.getFirst().get("notes"));
+            // Owner decision 2026-12-29: history is human-only; the open bundle remains explicit.
+            assertEquals(List.of(), recent, "bundleHistoryIsNotAssistantDiscovery");
+            var project = (Map<String, Object>) ctx.get("project");
+            var current = (Map<String, Object>) project.get("bundle");
+            assertEquals(fexp.toString(), current.get("source"));
+            assertEquals(written.get("identity"), current.get("identity"));
+            assertEquals("DEMO what the sender said this is", current.get("notes"));
         }
     }
 
@@ -815,8 +819,15 @@ class BundleProvenanceFrameTest {
     @SuppressWarnings("unchecked")
     void aWorkingFolderIsNeverListedAsEvidence(@TempDir Path tmp) throws Exception {
         assumeFalse(GraphicsEnvironment.isHeadless());
-        try (var f = shown(tmp)) {
-            Path dir = exchange(f, tmp);
+        try (var f = new AsyncOpenInterleavingFrameTest.Frame(tmp)) {
+            Path dir = exchange(f, tmp.toRealPath());
+            // Owner decision 2026-12-29: this is the open project's own exchange, not machine fallback.
+            var profile = telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.pathFor(tmp);
+            var seed = new telamin.fluxtion.audit.analyser.analyser.config.AppConfig();
+            seed.projectExchangeDir = "exchange";
+            telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.save(profile, seed,
+                    new telamin.fluxtion.audit.analyser.analyser.config.SettingsShare());
+            onEdt(() -> render(f.ex, "open", Map.of("project", profile.toString())));
             openLog(f, EvidenceCaptureFrameTest.DEMO_LOG);
             onEdt(() -> render(f.ex, "report", Map.of("bundle", Map.of("path", "real.fexp"))));
             assertEquals("WRITTEN", awaitDecided(f).get("phase"));

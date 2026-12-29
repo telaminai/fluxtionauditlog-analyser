@@ -515,10 +515,19 @@ CONTROLS = RELEASE_DOCS_FETCH_CONTROLS + [
      '                config.addRecentBundle(plan.source(), plan.identity(), plan.notes());\n',
      '',
      'BundleProvenanceFrameTest#anOpenedBundleIsDiscoverableAfterwards'),
+    # E26 owner decision: publishing machine history is now the fault, not withholding it.
     ('bundle-recent-published', UI + 'MainFrame.java',
-     '            if (need.test("bundles") && (!config.recentBundles.isEmpty() || exchangeHasBundles())) {\n',
-     '            if (false) {\n',
-     'BundleProvenanceFrameTest#anOpenedBundleIsDiscoverableAfterwards'),
+     '                bundles.put("recent", List.of());\n',
+     '                bundles.put("recent", config.recentBundles.stream().map(b -> Map.of("path", b.path())).toList());\n',
+     'AssistantHistoryPrivacyFrameTest#recentBundleNamesAndNotesStayOnTheMachine'),
+    ('bundle-machine-exchange-private', UI + 'MainFrame.java',
+     '        if (!exchange.fromProject()) return;\n',
+     '',
+     'AssistantHistoryPrivacyFrameTest#machineExchangeIsNotProjectBundleDiscovery'),
+    ('bundle-project-links-private', UI + 'MainFrame.java',
+     '        try { return root == null || path.toRealPath().startsWith(root); }\n',
+     '        try { path.toRealPath(); return true; }\n',
+     'AssistantHistoryPrivacyFrameTest#projectDiscoveryDoesNotFollowLinksIntoAnotherProject'),
     # #80, found by CI on 2026-09-30 (mutation shard 0): the project's evidence listing walked two levels
     # of the exchange directory, so it went inside a capture's .capture-... working folder -- listing what
     # is not evidence, and racing the writer that creates and deletes that folder under it. Files.walk

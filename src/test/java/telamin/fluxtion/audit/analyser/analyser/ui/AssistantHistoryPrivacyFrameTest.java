@@ -212,6 +212,74 @@ class AssistantHistoryPrivacyFrameTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void machineExchangeIsNotProjectBundleDiscovery(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        Path machine = java.nio.file.Files.createDirectories(tmp.resolve("DEMO-machine-exchange"));
+        java.nio.file.Files.writeString(machine.resolve("DEMO-other-bundle.fexp"), "not opened");
+        Path profile = telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.pathFor(tmp.resolve("project"));
+        var seed = new AppConfig();
+        seed.projectExchangeDir = "missing-exchange"; // refused project directory falls back to machine settings
+        telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.save(profile, seed,
+                new telamin.fluxtion.audit.analyser.analyser.config.SettingsShare());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                AppConfig cfg = (AppConfig) field(f.frame, "config");
+                cfg.assistantExports = true;
+                cfg.assistantExportDir = machine.toString();
+                for (boolean openProject : List.of(false, true)) {
+                    if (openProject) assertTrue(f.ex.render("open", Map.of("project", profile.toString())).ok());
+                    assertFalse(telamin.fluxtion.audit.analyser.analyser.config.ExchangeDir.of(cfg).fromProject(),
+                            "control: the effective directory really is machine tier");
+                    var reply = f.ex.render("context", Map.of());
+                    assertTrue(reply.ok(), reply.toJson());
+                    var context = (Map<String, Object>) reply.toMap().get("context");
+                    var bundles = (Map<String, Object>) context.get("bundles");
+                    assertNotNull(bundles);
+                    assertEquals(List.of(), bundles.get("inProject"));
+                    assertFalse(bundles.containsKey("inProjectDir"), "machine exchange location is not project discovery");
+                    assertFalse(bundles.toString().contains("DEMO-machine-exchange"));
+                    assertFalse(reply.toJson().contains("DEMO-other-bundle"));
+                }
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+
+    @Test
+    void projectDiscoveryDoesNotFollowLinksIntoAnotherProject(@TempDir Path tmp) throws Exception {
+        assumeFalse(GraphicsEnvironment.isHeadless());
+        Path root = java.nio.file.Files.createDirectories(tmp.resolve("project"));
+        Path exchange = java.nio.file.Files.createDirectories(root.resolve("exchange"));
+        java.nio.file.Files.writeString(exchange.resolve("DEMO-project-evidence.fexp"), "not opened");
+        Path other = java.nio.file.Files.createDirectories(tmp.resolve("other-project"));
+        Path secret = java.nio.file.Files.writeString(other.resolve("DEMO-other-project-evidence.fexp"), "not opened");
+        java.nio.file.Files.createSymbolicLink(exchange.resolve("linked-folder"), other);
+        java.nio.file.Files.createSymbolicLink(exchange.resolve("DEMO-external-file.fexp"), secret);
+        Path profile = telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.pathFor(root);
+        var seed = new AppConfig();
+        seed.projectExchangeDir = "exchange";
+        telamin.fluxtion.audit.analyser.analyser.config.ProjectProfile.save(profile, seed,
+                new telamin.fluxtion.audit.analyser.analyser.config.SettingsShare());
+        try (var f = new Frame(tmp)) {
+            onEdt(() -> {
+                AppConfig cfg = (AppConfig) field(f.frame, "config");
+                cfg.assistantExports = true;
+                assertTrue(f.ex.render("open", Map.of("project", profile.toString())).ok());
+                assertTrue(telamin.fluxtion.audit.analyser.analyser.config.ExchangeDir.of(cfg).fromProject());
+                var reply = f.ex.render("context", Map.of());
+                assertTrue(reply.ok(), reply.toJson());
+                assertTrue(reply.toJson().contains("DEMO-project-evidence.fexp"), "project discovery remains useful");
+                assertFalse(reply.toJson().contains("DEMO-other-project-evidence"),
+                        "E26: a linked child directory must not enumerate other project evidence");
+                assertFalse(reply.toJson().contains("DEMO-external-file.fexp"),
+                        "E26: an external file link is not this project's evidence");
+                assertFalse(f.frame.isVisible());
+            });
+        }
+    }
+
     private static String componentText(java.awt.Component c) {
         StringBuilder text = new StringBuilder();
         if (c instanceof javax.swing.JLabel label) text.append(label.getText());

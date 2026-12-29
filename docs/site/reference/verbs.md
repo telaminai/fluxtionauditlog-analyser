@@ -260,7 +260,7 @@ prompt and is served as `context.vocabulary.text`, so the assistant reads `live`
     full `context`. On the fixed test fixture the full response is 1709 bytes, `["menus"]` 541 and
     `["pairing"]` 817 — measured, not a promise about your session.
 
-Machine history is private: `bundles.recent` and `bundles.inProject` do not enumerate unopened bundles.
+Machine history is private: `bundles.recent` stays empty. `bundles.inProject` lists evidence only from the open project's own effective exchange directory (`inProjectDirTier: "project"`), excluding capture working folders and links outside the project. With no project or a machine-tier fallback, it stays empty and no `inProjectDir` is disclosed.
 An opened bundle is described by `project.bundle`. `restoration` reports state, generation, availability and per-input check statuses (unchanged, content changed or unavailable);
 input paths, identities and detailed recovery errors stay on the person's start page, including for section projections.
 Picture and reel capture refuse visible private start-page history or an open recent-file submenu before exposing it.
