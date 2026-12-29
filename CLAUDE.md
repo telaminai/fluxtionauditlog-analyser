@@ -127,8 +127,8 @@ architecture, conventions). This file is only the rules that must never be skipp
 
 ## Current work
 
-**Latest release: 1.40.3 (2026-11-04).** The tracker's delivery order (current as of 2026-11-05, after 1.40.3) is the
-place to start; the notes below are older context and may lag it. **1.40.1–1.40.3:** the compiler account offers
+**For the latest release, read the first versioned section in `CHANGELOG.md`.** For current work, read
+`docs/specs/tracker.md`; the notes below are historical context and may lag it. **1.40.1–1.40.3:** the compiler account offers
 Production and Staging; getting started opens with installing JBang; setup from your AI assistant (the Claude Code
 plugin, fluxtion-web) is a normal macOS release and starters build through compiler sign-in. The legacy RapidAPI route
 is retired (owner, 2026-11-05). Since 1.31.0: **1.40.0** *AI ▸ Compiler account…*

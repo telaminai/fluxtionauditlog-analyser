@@ -51,9 +51,15 @@ class DocsExternalAccessClaimsTest {
         assertTrue(page.contains("analyser-setup apply *"));
         assertFalse(page.contains("Shift+Tab"));
         assertFalse(Pattern.compile("`[0-9a-f]{7,40}`").matcher(page).find(), "no private commit IDs in the user guide");
-        assertTrue(page.contains("**Timing target:**"));
-        assertTrue(page.contains("four setup command approvals plus one native MCP approval"));
-        assertTrue(page.contains("did not establish this timing target"));
+        assertFalse(page.contains("**Timing target:**"));
+        assertFalse(page.contains("four setup command approvals plus one native MCP approval"));
+        assertFalse(page.contains("did not establish this timing target"));
+        int ask = page.indexOf("## 1. Ask");
+        int approve = page.indexOf("## 2. Approve");
+        int reconnect = page.indexOf("## 3. Reconnect and check");
+        int installed = page.indexOf("## What is installed");
+        assertTrue(ask >= 0 && ask < approve && approve < reconnect && reconnect < installed,
+                "Ask, Approve and Reconnect precede What is installed");
         assertFalse(page.contains("Publication pending"));
         assertFalse(page.contains("Requires the starter audit-export fix"));
         assertTrue(page.contains("/mcp reconnect plugin:fluxtion-analyser:fluxtion-analyser"));
