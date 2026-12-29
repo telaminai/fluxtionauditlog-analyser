@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 import tempfile
+import json
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("reference_set_bench", Path(__file__).with_name("reference-set-bench.py"))
@@ -48,6 +49,8 @@ class ShippedUrlsTest(unittest.TestCase):
             root = Path(tmp)
             for folder in ["src/main/resources", "docs/skills", "docs/handoff"]:
                 (root/folder).mkdir(parents=True)
+            (root/"src/main/resources/reference-set.json").write_text(json.dumps({"resources":[
+                {"id":"framework-canon","url":"https://raw.githubusercontent.com/telaminai/fluxtion/main/docs/claude.txt"}]}))
             (root/"src/main/resources/guide.md").write_text("https://telaminai.github.io/fluxtion/build/nodes/#nodes")
             (root/"docs/skills/README.md").write_text("https://raw.githubusercontent.com/telaminai/fluxtion/main/docs/claude.txt\nhttps://raw.githubusercontent.com/telaminai/fluxtionauditlog-analyser/main/docs/skills")
             (root/"docs/handoff/old.md").write_text("https://telaminai.github.io/fluxtion/home/quickstart/")

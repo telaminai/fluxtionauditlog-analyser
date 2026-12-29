@@ -74,6 +74,11 @@ def shipped_documentation_urls(repo):
     Archived experiments are evidence, not shipped instructions. Binary download URLs,
     action endpoints and user-supplied/example hosts are outside this documentation gate.
     """
+    resources = json.loads((repo / "src/main/resources/reference-set.json").read_text())["resources"]
+    hosts = {urlsplit(r["url"]).hostname for r in resources}
+    framework = urlsplit(next(r["url"] for r in resources if r["id"] == "framework-canon"))
+    owner = framework.path.strip("/").split("/")[0]
+    hosts.add(owner + ".github.io")
     found = set()
     for root in (repo / "src/main/resources", repo / "docs/skills"):
         for path in root.rglob("*"):
@@ -83,9 +88,9 @@ def shipped_documentation_urls(repo):
             for url in re.findall(r'https://[^\s<>"\)\]`\\]+', text):
                 url = url.rstrip(".,;")
                 parsed = urlsplit(url)
-                docs_host = parsed.hostname in {"telaminai.github.io", "fluxtion-playground.dev"}
-                raw_doc = parsed.hostname == "raw.githubusercontent.com" and parsed.path.startswith("/telaminai/") and "/docs/" in parsed.path
-                if not (docs_host or raw_doc): continue
+                raw_host = parsed.hostname == framework.hostname
+                raw_doc = raw_host and parsed.path.startswith("/" + owner + "/") and "/docs/" in parsed.path
+                if parsed.hostname not in hosts or (raw_host and not raw_doc): continue
                 suffix = pathlib.PurePosixPath(parsed.path.rstrip("/")).suffix.lower()
                 if suffix not in {"", ".md", ".txt", ".html"}: continue
                 # A raw-content directory is a URL prefix for constructing skill file URLs,
