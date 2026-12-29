@@ -48,7 +48,7 @@ The in-app assistant's provider, used only by the *In-app assistant* profile ([A
 | **Base URL (optional)** | empty | a proxy or a compatible endpoint |
 
 Regenerating a processor needs no key at all: the build signs in once per machine with
-`mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login`
+`mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login`
 (in CI, set `FLUXTION_API_TOKEN`). Build sign-in is not an analyser setting. **AI ▸ Compiler account…** shows your compiler account (plan, usage, signed-in email); it shares the machine sign-in with builds; environment and property overrides can select another account
 ([Connect a compiler account](../getting-started.md#connect-a-compiler-account)).
 

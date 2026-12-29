@@ -294,9 +294,9 @@ import telamin.fluxtion.audit.analyser.analyser.session.resume.ResumeEvents.Requ
  *
  * <pre>
  * generation time           : Not available
- * api version               : 1.1.0
- * analyser version          : 1.0.91
- * target generator version  : 1.0.92
+ * api version               : 1.2.0
+ * analyser version          : 1.1.0
+ * target generator version  : 1.1.0
  * </pre>
  *
  * Event classes supported:
@@ -653,6 +653,12 @@ public class SessionProcessor
   private boolean initCalled = false;
   private boolean processing = false;
   private boolean buffering = false;
+  //set while a failed call is closed: raised events are queued and discarded, the other entry points refuse
+  private boolean closing = false;
+  //the stop() calls nodes asked for in an event that have not run yet: each still runs, in turn, if the event fails
+  private int stopsAsked = 0;
+  //change report: whether anything changed in the most recent call, read by changedOnLastRun()
+  private boolean changedAcc = true;
   //M50/W1 - written by CallbackDispatcherImpl when it queues, cleared when it drains empty. Read on
   //the event path instead of walking processor->dispatcher->ArrayDeque to be told the queue is empty.
   //Measured saving on a 3-event-type graph: 0.098ns of a 5.61ns event on a JIT; nothing on native+PGO.
@@ -1563,10 +1569,15 @@ public class SessionProcessor
                 false)
           },
           new ProcessorDescriptor.Sink[] {},
-          new ProcessorDescriptor.Service[] {},
+          new ProcessorDescriptor.Service[] {
+            new ProcessorDescriptor.Service(
+                "adapter",
+                "telamin.fluxtion.audit.analyser.analyser.session.SessionDriver$Adapter",
+                ProcessorDescriptor.Service.Direction.REQUIRED)
+          },
           new DescriptorSupport.Meta(
               null,
-              "1.0.91",
+              "1.1.0",
               "a669c046829f2c553e2ecf4aed94c2472078da408945e465ec4e87baa391cdda",
               null));
 
@@ -1626,6 +1637,7 @@ public class SessionProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.Initialise
   public void init() {
     initCalled = true;
     auditEvent(Lifecycle.LifecycleEvent.Init);
@@ -1636,15 +1648,19 @@ public class SessionProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.Start
   public void start() {
     if (!initCalled) {
       throw new RuntimeException("init() must be called before start()");
     }
+    if (queuedInCycle("start", this::startQueued)) {
+      return;
+    }
+    beforeLifecycle("start");
     processing = true;
+    changedAcc = true;
     try {
-      auditEvent(Lifecycle.LifecycleEvent.Start);
-
-      afterEvent();
+      startCall();
       callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
@@ -1655,15 +1671,19 @@ public class SessionProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.StartComplete
   public void startComplete() {
     if (!initCalled) {
       throw new RuntimeException("init() must be called before startComplete()");
     }
+    if (queuedInCycle("startComplete", this::startCompleteQueued)) {
+      return;
+    }
+    beforeLifecycle("startComplete");
     processing = true;
+    changedAcc = true;
     try {
-      auditEvent(Lifecycle.LifecycleEvent.StartComplete);
-
-      afterEvent();
+      startCompleteCall();
       callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
@@ -1674,15 +1694,20 @@ public class SessionProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.Stop
   public void stop() {
     if (!initCalled) {
       throw new RuntimeException("init() must be called before stop()");
     }
+    if (queuedInCycle("stop", this::stopQueued)) {
+      stopsAsked++;
+      return;
+    }
+    beforeLifecycle("stop");
     processing = true;
+    changedAcc = true;
     try {
-      auditEvent(Lifecycle.LifecycleEvent.Stop);
-
-      afterEvent();
+      stopCall();
       callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
@@ -1693,7 +1718,15 @@ public class SessionProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.TearDown
   public void tearDown() {
+    if (queuedInCycle("tearDown", this::tearDownCall)) {
+      return;
+    }
+    tearDownCall();
+  }
+
+  private void tearDownCall() {
     initCalled = false;
     auditEvent(Lifecycle.LifecycleEvent.TearDown);
     serviceRegistry.tearDown();
@@ -1702,6 +1735,63 @@ public class SessionProcessor
     clock.tearDown();
     subscriptionManager.tearDown();
     afterEvent();
+  }
+
+  private void startCall() {
+    auditEvent(Lifecycle.LifecycleEvent.Start);
+
+    afterEvent();
+  }
+
+  /**
+   * start() as a node of this processor asked for it in an event, run in turn once that event is
+   * complete.
+   */
+  private void startQueued() {
+    if (!initCalled) {
+      throw new RuntimeException("init() must be called before start()");
+    }
+    changedAcc = true;
+    startCall();
+  }
+
+  private void startCompleteCall() {
+    auditEvent(Lifecycle.LifecycleEvent.StartComplete);
+
+    afterEvent();
+  }
+
+  /**
+   * startComplete() as a node of this processor asked for it in an event, run in turn once that
+   * event is complete.
+   */
+  private void startCompleteQueued() {
+    if (!initCalled) {
+      throw new RuntimeException("init() must be called before startComplete()");
+    }
+    changedAcc = true;
+    startCompleteCall();
+  }
+
+  private void stopCall() {
+    auditEvent(Lifecycle.LifecycleEvent.Stop);
+
+    afterEvent();
+  }
+
+  /**
+   * stop() as a node of this processor asked for it in an event, run in turn once that event is
+   * complete.
+   */
+  private void stopQueued() {
+    if (stopsAsked > 0) {
+      stopsAsked--;
+    }
+    if (!initCalled) {
+      throw new RuntimeException("init() must be called before stop()");
+    }
+    changedAcc = true;
+    stopCall();
   }
 
   @Override
@@ -1721,13 +1811,14 @@ public class SessionProcessor
   }
 
   private void processEvent(Object event) {
-    if (buffering) {
-      triggerCalculation();
-    }
     if (processing) {
       callbackDispatcher.queueReentrantEvent(event);
     } else {
+      if (buffering) {
+        triggerCalculation();
+      }
       processing = true;
+      changedAcc = false;
       try {
         onEventInternal(event);
         if (callbacksPending) {
@@ -3521,7 +3612,8 @@ public class SessionProcessor
   public void handleEvent(EventLogControlEvent typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(eventLogger, "eventLogger", "calculationLogConfig", typedEvent);
+    auditInvocation(
+        eventLogger, "eventLogger", "calculationLogConfig", "OnEventHandler", typedEvent);
     eventLogger.calculationLogConfig(typedEvent);
     afterEvent();
   }
@@ -3529,7 +3621,7 @@ public class SessionProcessor
   public void handleEvent(ClockStrategyEvent typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(clock, "clock", "setClockStrategy", typedEvent);
+    auditInvocation(clock, "clock", "setClockStrategy", "OnEventHandler", typedEvent);
     clock.setClockStrategy(typedEvent);
     afterEvent();
   }
@@ -3537,69 +3629,71 @@ public class SessionProcessor
   public void handleEvent(Cleared typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "cleared", typedEvent);
-    designSession.cleared(typedEvent);
+    auditInvocation(designSession, "designSession", "cleared", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.cleared(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(DiscoveryCompleted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "discovered", typedEvent);
-    designSession.discovered(typedEvent);
+    auditInvocation(designSession, "designSession", "discovered", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.discovered(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(DiscoveryRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "discover", typedEvent);
-    designSession.discover(typedEvent);
+    auditInvocation(designSession, "designSession", "discover", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.discover(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(FollowReadCompleted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "followed", typedEvent);
-    designSession.followed(typedEvent);
+    auditInvocation(designSession, "designSession", "followed", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.followed(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ReadCompleted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "read", typedEvent);
-    designSession.read(typedEvent);
+    auditInvocation(designSession, "designSession", "read", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.read(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ReadRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "requested", typedEvent);
-    designSession.requested(typedEvent);
+    auditInvocation(designSession, "designSession", "requested", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.requested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ResultReadCompleted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(designSession, "designSession", "result", typedEvent);
-    designSession.result(typedEvent);
+    auditInvocation(designSession, "designSession", "result", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.result(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ActionListenerConfigured typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(actionListener, "actionListener", "onConfigured", typedEvent);
+    auditInvocation(actionListener, "actionListener", "onConfigured", "OnEventHandler", typedEvent);
     isDirty_actionListener = actionListener.onConfigured(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onListenerConfigured", typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onListenerConfigured", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onListenerConfigured(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3607,157 +3701,178 @@ public class SessionProcessor
   public void handleEvent(AiClientsObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onClientsObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClientsObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onClientsObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupAlsoTurnOffChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onAlsoTurnOff", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onAlsoTurnOff", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onAlsoTurnOff(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupBack typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onBack", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onBack", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onBack(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupBuildModeAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onBuildModeAnswered", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onBuildModeAnswered", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onBuildModeAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupCancelled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onCancelled", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onCancelled", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onCancelled(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onSetupCancelled", typedEvent);
-    startPagePrompt.onSetupCancelled(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onSetupCancelled", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onSetupCancelled(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AiSetupCheckAgain typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onCheckAgain", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onCheckAgain", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onCheckAgain(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupChoiceMade typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onChoiceMade", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onChoiceMade", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onChoiceMade(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupClientChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onClientChosen", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClientChosen", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onClientChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupContinue typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onContinue", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onContinue", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onContinue(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupCopyRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onCopyRequested", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onCopyRequested", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onCopyRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupFirstRunDismissed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onFirstRunDismissed", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onFirstRunDismissed", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onFirstRunDismissed(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupMoreOptions typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onMoreOptions", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onMoreOptions", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onMoreOptions(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupPostureChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onPostureChosen", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onPostureChosen", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onPostureChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupRegisterRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onRegisterRequested", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegisterRequested", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onRegisterRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onSetupRequested", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onSetupRequested", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onSetupRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupStartupObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onStartupObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onStartupObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onStartupObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupSuggestedTaken typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onSuggestedTaken", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onSuggestedTaken", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onSuggestedTaken(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AiSetupTimerFired typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onTimerFired", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onTimerFired", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onTimerFired(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AssistantActionFinished typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onActionFinished", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onActionFinished", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onActionFinished(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3765,11 +3880,13 @@ public class SessionProcessor
   public void handleEvent(AssistantCancelRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onCancelRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCancelRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onCancelRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3777,11 +3894,13 @@ public class SessionProcessor
   public void handleEvent(AssistantCompletionFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onCompletionFailed", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCompletionFailed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onCompletionFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3789,11 +3908,13 @@ public class SessionProcessor
   public void handleEvent(AssistantCompletionReceived typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onCompletionReceived", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCompletionReceived", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onCompletionReceived(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3801,11 +3922,13 @@ public class SessionProcessor
   public void handleEvent(AssistantContextFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onContextFailed", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onContextFailed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onContextFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3813,11 +3936,13 @@ public class SessionProcessor
   public void handleEvent(AssistantContextPrepared typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onContextPrepared", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onContextPrepared", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onContextPrepared(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3825,11 +3950,13 @@ public class SessionProcessor
   public void handleEvent(AssistantDraftComposed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onDraftComposed", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onDraftComposed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onDraftComposed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3837,57 +3964,70 @@ public class SessionProcessor
   public void handleEvent(AssistantDraftPending typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onDraftPending", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onDraftPending", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onDraftPending(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AssistantEffectStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onEffectStarted", typedEvent);
-    isDirty_assistantLoop = assistantLoop.onEffectStarted(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onEffectStarted", "OnEventHandler", typedEvent);
+    assistantLoop.onEffectStarted(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AssistantFileExchangeObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onFileExchange", typedEvent);
-    isDirty_localAgentPermission = localAgentPermission.onFileExchange(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onFileExchange",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onFileExchange(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AssistantFullProfileAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onFullProfileAnswered", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onFullProfileAnswered", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onFullProfileAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AssistantHandoffRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onHandoffRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onHandoffRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onHandoffRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onAssistantHandoffRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onAssistantHandoffRequested(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(walkPlayback, "walkPlayback", "onAssistantHandoffRequested", typedEvent);
-    walkPlayback.onAssistantHandoffRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AssistantHostRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onHostRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onHostRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onHostRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3895,11 +4035,12 @@ public class SessionProcessor
   public void handleEvent(AssistantHostShown typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onHostShown", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onHostShown", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onHostShown(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3907,17 +4048,22 @@ public class SessionProcessor
   public void handleEvent(AssistantModeChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onModeChosen", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onModeChosen", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onModeChosen(typedEvent);
-    auditInvocation(assistantMode, "assistantMode", "onModeChosen", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(assistantMode, "assistantMode", "onModeChosen", "OnEventHandler", typedEvent);
     isDirty_assistantMode = assistantMode.onModeChosen(typedEvent);
-    auditInvocation(assistantLoop, "assistantLoop", "onModeChosen", typedEvent);
+    changedAcc |= isDirty_assistantMode;
+    auditInvocation(assistantLoop, "assistantLoop", "onModeChosen", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onModeChosen(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onModeChosen", typedEvent);
-    startPagePrompt.onModeChosen(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onModeChosen", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onModeChosen(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3925,11 +4071,13 @@ public class SessionProcessor
   public void handleEvent(AssistantNewChatRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onNewChatRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onNewChatRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onNewChatRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3937,11 +4085,13 @@ public class SessionProcessor
   public void handleEvent(AssistantOpenApplied typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onAssistantOpenApplied", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onAssistantOpenApplied", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onAssistantOpenApplied(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3949,11 +4099,13 @@ public class SessionProcessor
   public void handleEvent(AssistantOpenApplyFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onAssistantOpenApplyFailed", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onAssistantOpenApplyFailed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onAssistantOpenApplyFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3961,15 +4113,19 @@ public class SessionProcessor
   public void handleEvent(AssistantProfileApplied typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onProfileApplied", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onProfileApplied(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onProfileApplied", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(aiSetup, "aiSetup", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onProfileApplied(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onProfileApplied", typedEvent);
-    startPagePrompt.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onProfileApplied(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -3977,53 +4133,62 @@ public class SessionProcessor
   public void handleEvent(AssistantProfileChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onProfileChosen", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onProfileChosen", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onProfileChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(AssistantProfileObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onProfileObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onProfileObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onProfileObserved(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onProfileObserved", typedEvent);
-    startPagePrompt.onProfileObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onProfileObserved", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onProfileObserved(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AssistantProfilesShown typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onProfilesShown", typedEvent);
-    isDirty_aiSetup = aiSetup.onProfilesShown(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onProfilesShown", "OnEventHandler", typedEvent);
+    aiSetup.onProfilesShown(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AssistantSendRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onSendRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onSendRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onSendRequested(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onAssistantSend", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(aiSetup, "aiSetup", "onAssistantSend", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onAssistantSend(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onAssistantSendRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onAssistantSendRequested(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(walkPlayback, "walkPlayback", "onAssistantSendRequested", typedEvent);
-    walkPlayback.onAssistantSendRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(AssistantTabShown typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onAssistantTabShown", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onAssistantTabShown", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onAssistantTabShown(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4031,23 +4196,30 @@ public class SessionProcessor
   public void handleEvent(BridgeObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onBridgeObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onBridgeObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onBridgeObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(BundleCaptureRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(evidenceCapture, "evidenceCapture", "onBundleCaptureRequested", typedEvent);
-    evidenceCapture.onBundleCaptureRequested(typedEvent);
+    auditInvocation(
+        evidenceCapture,
+        "evidenceCapture",
+        "onBundleCaptureRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= evidenceCapture.onBundleCaptureRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(BundleDeleted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(evidenceCapture, "evidenceCapture", "onBundleDeleted", typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onBundleDeleted", "OnEventHandler", typedEvent);
     evidenceCapture.onBundleDeleted(typedEvent);
     afterEvent();
   }
@@ -4055,43 +4227,49 @@ public class SessionProcessor
   public void handleEvent(BundleFlagsRestored typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(bundleFlags, "bundleFlags", "onBundleFlagsRestored", typedEvent);
-    bundleFlags.onBundleFlagsRestored(typedEvent);
+    auditInvocation(
+        bundleFlags, "bundleFlags", "onBundleFlagsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onBundleFlagsRestored(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(BundleRootsRestored typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(bundleAnchor, "bundleAnchor", "onBundleRootsRestored", typedEvent);
-    bundleAnchor.onBundleRootsRestored(typedEvent);
+    auditInvocation(
+        bundleAnchor, "bundleAnchor", "onBundleRootsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= bundleAnchor.onBundleRootsRestored(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(BundleWriteFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(evidenceCapture, "evidenceCapture", "onBundleWriteFailed", typedEvent);
-    evidenceCapture.onBundleWriteFailed(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onBundleWriteFailed", "OnEventHandler", typedEvent);
+    changedAcc |= evidenceCapture.onBundleWriteFailed(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(BundleWritten typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(evidenceCapture, "evidenceCapture", "onBundleWritten", typedEvent);
-    evidenceCapture.onBundleWritten(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onBundleWritten", "OnEventHandler", typedEvent);
+    changedAcc |= evidenceCapture.onBundleWritten(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(CanvasLeftAssistant typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(assistantLoop, "assistantLoop", "onCanvasLeftAssistant", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCanvasLeftAssistant", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onCanvasLeftAssistant(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4099,7 +4277,8 @@ public class SessionProcessor
   public void handleEvent(CaptureStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(evidenceCapture, "evidenceCapture", "onCaptureStarted", typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onCaptureStarted", "OnEventHandler", typedEvent);
     evidenceCapture.onCaptureStarted(typedEvent);
     afterEvent();
   }
@@ -4107,57 +4286,74 @@ public class SessionProcessor
   public void handleEvent(ClaudeAuthObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onClaudeAuthObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClaudeAuthObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onClaudeAuthObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(ClaudeObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onClaudeObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClaudeObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onClaudeObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(CloseRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onCloseRequested", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onCloseRequested", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onCloseRequested(typedEvent);
+    changedAcc |= isDirty_operationGate;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onCloseRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCloseRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onCloseRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4165,53 +4361,70 @@ public class SessionProcessor
   public void handleEvent(DraftPlaced typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onDraftPlaced", typedEvent);
-    isDirty_localAgentSession = localAgentSession.onDraftPlaced(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onDraftPlaced", "OnEventHandler", typedEvent);
+    localAgentSession.onDraftPlaced(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(EffectFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onEffectFailed", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onEffectFailed", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onEffectFailed(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onEffectFailed", typedEvent);
-    effectOutcomes.onEffectFailed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onEffectFailed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onEffectFailed(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onEffectFailed", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onEffectFailed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onEffectFailed(typedEvent);
-    auditInvocation(sessionBoundary, "sessionBoundary", "onEffectFailed", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onEffectFailed", "OnEventHandler", typedEvent);
     isDirty_sessionBoundary = sessionBoundary.onEffectFailed(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4219,31 +4432,34 @@ public class SessionProcessor
   public void handleEvent(ExampleDeadlinePassed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(exampleDownload, "exampleDownload", "onDeadline", typedEvent);
-    exampleDownload.onDeadline(typedEvent);
+    auditInvocation(exampleDownload, "exampleDownload", "onDeadline", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onDeadline(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ExampleDownloadConfirmed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(exampleDownload, "exampleDownload", "onConfirmed", typedEvent);
-    exampleDownload.onConfirmed(typedEvent);
+    auditInvocation(
+        exampleDownload, "exampleDownload", "onConfirmed", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onConfirmed(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ExampleDownloadRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(exampleDownload, "exampleDownload", "onRequested", typedEvent);
-    exampleDownload.onRequested(typedEvent);
+    auditInvocation(
+        exampleDownload, "exampleDownload", "onRequested", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ExampleEffectStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(exampleDownload, "exampleDownload", "onEffectStarted", typedEvent);
+    auditInvocation(
+        exampleDownload, "exampleDownload", "onEffectStarted", "OnEventHandler", typedEvent);
     exampleDownload.onEffectStarted(typedEvent);
     afterEvent();
   }
@@ -4251,29 +4467,32 @@ public class SessionProcessor
   public void handleEvent(ExampleFetched typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(exampleDownload, "exampleDownload", "onFetched", typedEvent);
-    exampleDownload.onFetched(typedEvent);
+    auditInvocation(exampleDownload, "exampleDownload", "onFetched", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onFetched(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ExampleUnpacked typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(exampleDownload, "exampleDownload", "onUnpacked", typedEvent);
-    exampleDownload.onUnpacked(typedEvent);
+    auditInvocation(exampleDownload, "exampleDownload", "onUnpacked", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onUnpacked(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ExternalAccessAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(actionListener, "actionListener", "onExternalAccessAnswered", typedEvent);
+    auditInvocation(
+        actionListener, "actionListener", "onExternalAccessAnswered", "OnEventHandler", typedEvent);
     isDirty_actionListener = actionListener.onExternalAccessAnswered(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onExternalAccessAnswered", typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onExternalAccessAnswered", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onExternalAccessAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4281,13 +4500,16 @@ public class SessionProcessor
   public void handleEvent(ExternalAccessChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(actionListener, "actionListener", "onExternalChosen", typedEvent);
+    auditInvocation(
+        actionListener, "actionListener", "onExternalChosen", "OnEventHandler", typedEvent);
     isDirty_actionListener = actionListener.onExternalChosen(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onExternalChosen", typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onExternalChosen", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onExternalChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4295,13 +4517,20 @@ public class SessionProcessor
   public void handleEvent(ExternalAccessRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(actionListener, "actionListener", "onExternalAccessRequested", typedEvent);
+    auditInvocation(
+        actionListener,
+        "actionListener",
+        "onExternalAccessRequested",
+        "OnEventHandler",
+        typedEvent);
     isDirty_actionListener = actionListener.onExternalAccessRequested(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onExternalAccessRequested", typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onExternalAccessRequested", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onExternalAccessRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4309,15 +4538,17 @@ public class SessionProcessor
   public void handleEvent(ExternalClientSeen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onClientSeen", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClientSeen", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onClientSeen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(FollowSet typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(evidenceCapture, "evidenceCapture", "onFollowSet", typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onFollowSet", "OnEventHandler", typedEvent);
     evidenceCapture.onFollowSet(typedEvent);
     afterEvent();
   }
@@ -4325,8 +4556,9 @@ public class SessionProcessor
   public void handleEvent(FollowToggled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(openLog, "openLog", "onFollowToggled", typedEvent);
+    auditInvocation(openLog, "openLog", "onFollowToggled", "OnEventHandler", typedEvent);
     isDirty_openLog = openLog.onFollowToggled(typedEvent);
+    changedAcc |= isDirty_openLog;
     commonDispatchTail_1(typedEvent);
     afterEvent();
   }
@@ -4334,43 +4566,57 @@ public class SessionProcessor
   public void handleEvent(GraphCleared typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onGraphCleared", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onGraphCleared", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onGraphCleared(typedEvent);
-    auditInvocation(openGraph, "openGraph", "onGraphCleared", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(openGraph, "openGraph", "onGraphCleared", "OnEventHandler", typedEvent);
     isDirty_openGraph = openGraph.onGraphCleared(typedEvent);
+    changedAcc |= isDirty_openGraph;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onGraphCleared", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onGraphCleared", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onGraphCleared(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4378,45 +4624,60 @@ public class SessionProcessor
   public void handleEvent(GraphClosed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onGraphClosed", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onGraphClosed", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onGraphClosed(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onGraphClosed", typedEvent);
-    effectOutcomes.onGraphClosed(typedEvent);
-    auditInvocation(openGraph, "openGraph", "onGraphClosed", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onGraphClosed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onGraphClosed(typedEvent);
+    auditInvocation(openGraph, "openGraph", "onGraphClosed", "OnEventHandler", typedEvent);
     isDirty_openGraph = openGraph.onGraphClosed(typedEvent);
+    changedAcc |= isDirty_openGraph;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onGraphClosed", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onGraphClosed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onGraphClosed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4424,48 +4685,64 @@ public class SessionProcessor
   public void handleEvent(GraphOpened typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onGraphOpened", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onGraphOpened", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onGraphOpened(typedEvent);
-    auditInvocation(openGraph, "openGraph", "onGraphOpened", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(openGraph, "openGraph", "onGraphOpened", "OnEventHandler", typedEvent);
     isDirty_openGraph = openGraph.onGraphOpened(typedEvent);
+    changedAcc |= isDirty_openGraph;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
-    auditInvocation(onboardingProposal, "onboardingProposal", "onGraphOpened", typedEvent);
-    isDirty_onboardingProposal = onboardingProposal.onGraphOpened(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onGraphOpened", "OnEventHandler", typedEvent);
+    onboardingProposal.onGraphOpened(typedEvent);
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onGraphOpened", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onGraphOpened", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onGraphOpened(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(projectReopenOffer, "projectReopenOffer", "onGraphOpened", typedEvent);
-    projectReopenOffer.onGraphOpened(typedEvent);
+    auditInvocation(
+        projectReopenOffer, "projectReopenOffer", "onGraphOpened", "OnEventHandler", typedEvent);
+    changedAcc |= projectReopenOffer.onGraphOpened(typedEvent);
     afterEvent();
   }
 
@@ -4473,32 +4750,43 @@ public class SessionProcessor
     auditEvent(typedEvent);
     //Default, no filter methods
     auditInvocation(
-        localAgentPermission, "localAgentPermission", "onHostedCallAbandoned", typedEvent);
-    isDirty_localAgentPermission = localAgentPermission.onHostedCallAbandoned(typedEvent);
+        localAgentPermission,
+        "localAgentPermission",
+        "onHostedCallAbandoned",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onHostedCallAbandoned(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(HostedCallPresented typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onHostedCall", typedEvent);
-    isDirty_localAgentPermission = localAgentPermission.onHostedCall(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onHostedCall", "OnEventHandler", typedEvent);
+    localAgentPermission.onHostedCall(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(HostedCallRefusedByServer typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onHostedRefusedByServer", typedEvent);
-    isDirty_localAgentSession = localAgentSession.onHostedRefusedByServer(typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onHostedRefusedByServer",
+        "OnEventHandler",
+        typedEvent);
+    localAgentSession.onHostedRefusedByServer(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(HostedProjectOutputOpened typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectOutputs, "projectOutputs", "onHostedOpened", typedEvent);
-    projectOutputs.onHostedOpened(typedEvent);
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onHostedOpened", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onHostedOpened(typedEvent);
     afterEvent();
   }
 
@@ -4506,8 +4794,12 @@ public class SessionProcessor
     auditEvent(typedEvent);
     //Default, no filter methods
     auditInvocation(
-        localAgentPermission, "localAgentPermission", "onHostedReportApply", typedEvent);
-    isDirty_localAgentPermission = localAgentPermission.onHostedReportApply(typedEvent);
+        localAgentPermission,
+        "localAgentPermission",
+        "onHostedReportApply",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onHostedReportApply(typedEvent);
     afterEvent();
   }
 
@@ -4515,19 +4807,29 @@ public class SessionProcessor
     auditEvent(typedEvent);
     //Default, no filter methods
     auditInvocation(
-        localAgentPermission, "localAgentPermission", "onHostedReportWritten", typedEvent);
-    isDirty_localAgentPermission = localAgentPermission.onHostedReportWritten(typedEvent);
+        localAgentPermission,
+        "localAgentPermission",
+        "onHostedReportWritten",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onHostedReportWritten(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(LocalAgentActivityAcknowledged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onActivityAcknowledged", typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onActivityAcknowledged",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentSession = localAgentSession.onActivityAcknowledged(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4535,11 +4837,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentActivityTick typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onActivityTick", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onActivityTick", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onActivityTick(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4547,11 +4851,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentAskAgainRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onAskAgain", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onAskAgain", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onAskAgain(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4559,13 +4865,17 @@ public class SessionProcessor
   public void handleEvent(LocalAgentBridgeServed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(actionListener, "actionListener", "onBridgeServed", typedEvent);
+    auditInvocation(
+        actionListener, "actionListener", "onBridgeServed", "OnEventHandler", typedEvent);
     isDirty_actionListener = actionListener.onBridgeServed(typedEvent);
-    auditInvocation(localAgentSession, "localAgentSession", "onBridgeServed", typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onBridgeServed", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onBridgeServed(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4573,21 +4883,30 @@ public class SessionProcessor
   public void handleEvent(LocalAgentCallAdmissionRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onCallAdmission", typedEvent);
-    isDirty_localAgentSession = localAgentSession.onCallAdmission(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onCallAdmission", "OnEventHandler", typedEvent);
+    localAgentSession.onCallAdmission(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(LocalAgentConsentChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onConsentChanged", typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onConsentChanged",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onConsentChanged(typedEvent);
-    auditInvocation(localAgentSession, "localAgentSession", "onConsentChanged", typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onConsentChanged", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onConsentChanged(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4595,11 +4914,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentCostObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onCostObserved", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onCostObserved", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onCostObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4607,11 +4928,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentDiagnostics typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onDiagnostics", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onDiagnostics", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onDiagnostics(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4619,11 +4942,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentDraftComposed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onDraftComposed", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onDraftComposed", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onDraftComposed(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4631,11 +4956,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentEffectStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onEffectStarted", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onEffectStarted", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onEffectStarted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4643,15 +4970,19 @@ public class SessionProcessor
   public void handleEvent(LocalAgentExited typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onExited", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onExited", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onExited(typedEvent);
-    auditInvocation(localAgentSession, "localAgentSession", "onExited", typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onExited", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onExited(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onExited", typedEvent);
-    projectOutputs.onExited(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(projectOutputs, "projectOutputs", "onExited", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onExited(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4659,11 +4990,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentFolderAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onFolderAnswered", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onFolderAnswered", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onFolderAnswered(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4671,11 +5004,17 @@ public class SessionProcessor
   public void handleEvent(LocalAgentGrantExpired typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onGrantExpired", typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onGrantExpired",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onGrantExpired(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4683,11 +5022,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentHookObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onHookObserved", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onHookObserved", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onHookObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4695,11 +5036,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentInitObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onInitObserved", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onInitObserved", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onInitObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4707,11 +5050,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentInitialized typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onInitialized", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onInitialized", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onInitialized(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4719,11 +5064,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentInterruptAcked typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onInterruptAcked", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onInterruptAcked", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onInterruptAcked(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4731,11 +5078,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentModeObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onModeObserved", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onModeObserved", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onModeObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4743,13 +5092,17 @@ public class SessionProcessor
   public void handleEvent(LocalAgentNewChatRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onNewChat", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onNewChat", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onNewChat(typedEvent);
-    auditInvocation(localAgentSession, "localAgentSession", "onNewChatRequested", typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onNewChatRequested", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onNewChatRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4757,11 +5110,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentNoted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onNoted", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onNoted", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onNoted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4769,19 +5124,22 @@ public class SessionProcessor
   public void handleEvent(LocalAgentPermissionAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onAnswered", typedEvent);
-    isDirty_localAgentPermission = localAgentPermission.onAnswered(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onAnswered", "OnEventHandler", typedEvent);
+    localAgentPermission.onAnswered(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(LocalAgentPermissionCancelled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onCancelled", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onCancelled", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onCancelled(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4789,11 +5147,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentPermissionChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onChosen", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onChosen", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onChosen(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4801,11 +5161,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentPermissionDeadline typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onDeadline", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onDeadline", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onDeadline(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4813,11 +5175,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentPermissionRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onRequested", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onRequested", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onRequested(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4825,11 +5189,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentProgressObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onProgress", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onProgress", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onProgress(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4837,11 +5203,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentRestartAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onRestartAnswered", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onRestartAnswered", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onRestartAnswered(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4849,11 +5217,17 @@ public class SessionProcessor
   public void handleEvent(LocalAgentRestartOfferRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onRestartOfferRequested", typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onRestartOfferRequested",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentSession = localAgentSession.onRestartOfferRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4861,13 +5235,16 @@ public class SessionProcessor
   public void handleEvent(LocalAgentSendRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onSendRequested", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onSendRequested", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onSendRequested(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onLocalAgentSend", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(aiSetup, "aiSetup", "onLocalAgentSend", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onLocalAgentSend(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4875,11 +5252,17 @@ public class SessionProcessor
   public void handleEvent(LocalAgentSetupDirectoryChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onSetupDirectoryChosen", typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onSetupDirectoryChosen",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentSession = localAgentSession.onSetupDirectoryChosen(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4887,13 +5270,16 @@ public class SessionProcessor
   public void handleEvent(LocalAgentSpawned typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onSpawned", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onSpawned", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onSpawned(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onSpawned", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(starterProject, "starterProject", "onSpawned", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onSpawned(typedEvent);
+    changedAcc |= isDirty_starterProject;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4901,11 +5287,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentStartDeadline typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onStartDeadline", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStartDeadline", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onStartDeadline(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4913,13 +5301,16 @@ public class SessionProcessor
   public void handleEvent(LocalAgentStartRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onStartRequested", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStartRequested", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onStartRequested(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onStartRequested", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(aiSetup, "aiSetup", "onStartRequested", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onStartRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4927,11 +5318,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentStatusObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onStatusObserved", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStatusObserved", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onStatusObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4939,11 +5332,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentStopDeadline typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onStopDeadline", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStopDeadline", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onStopDeadline(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4951,13 +5346,21 @@ public class SessionProcessor
   public void handleEvent(LocalAgentStopRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onStopRequested", typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onStopRequested",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onStopRequested(typedEvent);
-    auditInvocation(localAgentSession, "localAgentSession", "onStopRequested", typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStopRequested", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onStopRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4965,13 +5368,17 @@ public class SessionProcessor
   public void handleEvent(LocalAgentSwitchChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onSwitchChosen", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onSwitchChosen", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onSwitchChosen(typedEvent);
-    auditInvocation(sessionBoundary, "sessionBoundary", "onSwitchChosen", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onSwitchChosen", "OnEventHandler", typedEvent);
     isDirty_sessionBoundary = sessionBoundary.onSwitchChosen(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4979,11 +5386,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentTextUpdated typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onTextUpdated", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onTextUpdated", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onTextUpdated(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -4991,11 +5400,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentToolFinished typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onToolFinished", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onToolFinished", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onToolFinished(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5003,11 +5414,13 @@ public class SessionProcessor
   public void handleEvent(LocalAgentToolStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onToolStarted", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onToolStarted", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onToolStarted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5015,15 +5428,19 @@ public class SessionProcessor
   public void handleEvent(LocalAgentTurnEnded typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentPermission, "localAgentPermission", "onTurnEnded", typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onTurnEnded", "OnEventHandler", typedEvent);
     isDirty_localAgentPermission = localAgentPermission.onTurnEnded(typedEvent);
-    auditInvocation(localAgentSession, "localAgentSession", "onTurnEnded", typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onTurnEnded", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onTurnEnded(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onTurnEnded", typedEvent);
-    projectOutputs.onTurnEnded(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(projectOutputs, "projectOutputs", "onTurnEnded", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onTurnEnded(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5031,13 +5448,16 @@ public class SessionProcessor
   public void handleEvent(LocalAgentTurnStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onTurnStarted", typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onTurnStarted", "OnEventHandler", typedEvent);
     isDirty_localAgentSession = localAgentSession.onTurnStarted(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onTurnStarted", typedEvent);
-    projectOutputs.onTurnStarted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onTurnStarted", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onTurnStarted(typedEvent);
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5045,45 +5465,60 @@ public class SessionProcessor
   public void handleEvent(LogAppended typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onLogAppended", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogAppended", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onLogAppended(typedEvent);
+    changedAcc |= isDirty_operationGate;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
-    auditInvocation(openLog, "openLog", "onLogAppended", typedEvent);
+    auditInvocation(openLog, "openLog", "onLogAppended", "OnEventHandler", typedEvent);
     isDirty_openLog = openLog.onLogAppended(typedEvent);
-    if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
-      isDirty_logEvidence = logEvidence.onOpenLogChanged();
-    }
-    auditInvocation(logEvidence, "logEvidence", "onLogAppended", typedEvent);
+    changedAcc |= isDirty_openLog;
+    auditInvocation(logEvidence, "logEvidence", "onLogAppended", "OnEventHandler", typedEvent);
     isDirty_logEvidence = logEvidence.onLogAppended(typedEvent);
+    changedAcc |= isDirty_logEvidence;
+    if (guardCheck_logEvidence()) {
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
+      isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
+    }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
-    if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
-      isDirty_recordsView = recordsView.onOpenLogChanged();
-    }
-    auditInvocation(recordsView, "recordsView", "onLogAppended", typedEvent);
+    auditInvocation(recordsView, "recordsView", "onLogAppended", "OnEventHandler", typedEvent);
     isDirty_recordsView = recordsView.onLogAppended(typedEvent);
+    changedAcc |= isDirty_recordsView;
+    if (guardCheck_recordsView()) {
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
+      isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
+    }
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5091,43 +5526,57 @@ public class SessionProcessor
   public void handleEvent(LogCleared typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onLogCleared", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogCleared", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onLogCleared(typedEvent);
+    changedAcc |= isDirty_operationGate;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
-    auditInvocation(openLog, "openLog", "onLogCleared", typedEvent);
+    auditInvocation(openLog, "openLog", "onLogCleared", "OnEventHandler", typedEvent);
     isDirty_openLog = openLog.onLogCleared(typedEvent);
+    changedAcc |= isDirty_openLog;
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onLogCleared", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onLogCleared", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onLogCleared(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5135,45 +5584,59 @@ public class SessionProcessor
   public void handleEvent(LogClosed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onLogClosed", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogClosed", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onLogClosed(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onLogClosed", typedEvent);
-    effectOutcomes.onLogClosed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(effectOutcomes, "effectOutcomes", "onLogClosed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onLogClosed(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
-    auditInvocation(openLog, "openLog", "onLogClosed", typedEvent);
+    auditInvocation(openLog, "openLog", "onLogClosed", "OnEventHandler", typedEvent);
     isDirty_openLog = openLog.onLogClosed(typedEvent);
+    changedAcc |= isDirty_openLog;
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onLogClosed", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onLogClosed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onLogClosed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5181,11 +5644,13 @@ public class SessionProcessor
   public void handleEvent(LogContentObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(logEvidence, "logEvidence", "onLogContentObserved", typedEvent);
+    auditInvocation(
+        logEvidence, "logEvidence", "onLogContentObserved", "OnEventHandler", typedEvent);
     isDirty_logEvidence = logEvidence.onLogContentObserved(typedEvent);
+    changedAcc |= isDirty_logEvidence;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     afterEvent();
   }
@@ -5193,8 +5658,9 @@ public class SessionProcessor
   public void handleEvent(LogIdentityObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(openLog, "openLog", "onLogIdentityObserved", typedEvent);
+    auditInvocation(openLog, "openLog", "onLogIdentityObserved", "OnEventHandler", typedEvent);
     isDirty_openLog = openLog.onLogIdentityObserved(typedEvent);
+    changedAcc |= isDirty_openLog;
     commonDispatchTail_1(typedEvent);
     afterEvent();
   }
@@ -5202,47 +5668,64 @@ public class SessionProcessor
   public void handleEvent(LogOpenFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onLogOpenFailed", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onLogOpenFailed", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onLogOpenFailed(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onLogOpenFailed", typedEvent);
-    effectOutcomes.onLogOpenFailed(typedEvent);
-    auditInvocation(logOpening, "logOpening", "onLogOpenFailed", typedEvent);
-    logOpening.onLogOpenFailed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onLogOpenFailed(typedEvent);
+    auditInvocation(logOpening, "logOpening", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    changedAcc |= logOpening.onLogOpenFailed(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
-    auditInvocation(onboardingProposal, "onboardingProposal", "onLogOpenFailed", typedEvent);
-    isDirty_onboardingProposal = onboardingProposal.onLogOpenFailed(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    onboardingProposal.onLogOpenFailed(typedEvent);
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onLogOpenFailed", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onLogOpenFailed", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onLogOpenFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5250,203 +5733,280 @@ public class SessionProcessor
   public void handleEvent(LogOpened typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onLogOpened", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogOpened", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onLogOpened(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onLogOpened", typedEvent);
-    effectOutcomes.onLogOpened(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(effectOutcomes, "effectOutcomes", "onLogOpened", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onLogOpened(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
-    auditInvocation(openLog, "openLog", "onLogOpened", typedEvent);
+    auditInvocation(openLog, "openLog", "onLogOpened", "OnEventHandler", typedEvent);
     isDirty_openLog = openLog.onLogOpened(typedEvent);
+    changedAcc |= isDirty_openLog;
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
-    auditInvocation(onboardingProposal, "onboardingProposal", "onLogOpened", typedEvent);
-    isDirty_onboardingProposal = onboardingProposal.onLogOpened(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onLogOpened", "OnEventHandler", typedEvent);
+    onboardingProposal.onLogOpened(typedEvent);
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
-    auditInvocation(logArrival, "logArrival", "onLogOpened", typedEvent);
-    logArrival.onLogOpened(typedEvent);
+    auditInvocation(logArrival, "logArrival", "onLogOpened", "OnEventHandler", typedEvent);
+    changedAcc |= logArrival.onLogOpened(typedEvent);
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onLogOpened", typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onLogOpened", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onLogOpened(typedEvent);
-    auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onLogOpened", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onLogOpened", "OnEventHandler", typedEvent);
     isDirty_startPageNoLogHint = startPageNoLogHint.onLogOpened(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(bundleFlags, "bundleFlags", "onLogOpened", typedEvent);
-    bundleFlags.onLogOpened(typedEvent);
+    auditInvocation(bundleFlags, "bundleFlags", "onLogOpened", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onLogOpened(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(McpReadinessObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onReadiness", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onReadiness", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onReadiness(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(McpRegistrationChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onRegistrationChanged", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegistrationChanged", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onRegistrationChanged(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(McpRegistrationObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onRegistrationObserved", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegistrationObserved", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onRegistrationObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(MembershipCompared typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(pairingQualifier, "pairingQualifier", "onMembershipCompared", typedEvent);
-    pairingQualifier.onMembershipCompared(typedEvent);
+    auditInvocation(
+        pairingQualifier, "pairingQualifier", "onMembershipCompared", "OnEventHandler", typedEvent);
+    changedAcc |= pairingQualifier.onMembershipCompared(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(OpenLogRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onOpenLogRequested", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onOpenLogRequested", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onOpenLogRequested(typedEvent);
-    auditInvocation(logOpening, "logOpening", "onOpenLogRequested", typedEvent);
-    logOpening.onOpenLogRequested(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(logOpening, "logOpening", "onOpenLogRequested", "OnEventHandler", typedEvent);
+    changedAcc |= logOpening.onOpenLogRequested(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
-    auditInvocation(logArrival, "logArrival", "onOpenLogRequested", typedEvent);
-    logArrival.onOpenLogRequested(typedEvent);
+    auditInvocation(logArrival, "logArrival", "onOpenLogRequested", "OnEventHandler", typedEvent);
+    changedAcc |= logArrival.onOpenLogRequested(typedEvent);
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onOpenLogRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onOpenLogRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onOpenLogRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(projectReopenOffer, "projectReopenOffer", "onOpenLogRequested", typedEvent);
-    projectReopenOffer.onOpenLogRequested(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onOpenLogRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onOpenLogRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(OpenProjectRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onOpenProjectRequested", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onOpenProjectRequested", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onOpenProjectRequested(typedEvent);
-    auditInvocation(openBundle, "openBundle", "onOpenProjectRequested", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        openBundle, "openBundle", "onOpenProjectRequested", "OnEventHandler", typedEvent);
     isDirty_openBundle = openBundle.onOpenProjectRequested(typedEvent);
+    changedAcc |= isDirty_openBundle;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onOpenProjectRequested", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onOpenProjectRequested", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onOpenProjectRequested(typedEvent);
-    auditInvocation(sessionBoundary, "sessionBoundary", "onOpenProjectRequested", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onOpenProjectRequested", "OnEventHandler", typedEvent);
     isDirty_sessionBoundary = sessionBoundary.onOpenProjectRequested(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(projectReopenOffer, "projectReopenOffer", "onOpenProjectRequested", typedEvent);
-    projectReopenOffer.onOpenProjectRequested(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onOpenProjectRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onOpenProjectRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(OpenRequestReceived typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(ignoredParameters, "ignoredParameters", "onOpenRequestReceived", typedEvent);
-    ignoredParameters.onOpenRequestReceived(typedEvent);
+    auditInvocation(
+        ignoredParameters,
+        "ignoredParameters",
+        "onOpenRequestReceived",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= ignoredParameters.onOpenRequestReceived(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(Pending typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onPending", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onPending", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onPending(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onPending", typedEvent);
-    effectOutcomes.onPending(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(effectOutcomes, "effectOutcomes", "onPending", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onPending(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     commonDispatchTail_1(typedEvent);
     afterEvent();
@@ -5455,11 +6015,13 @@ public class SessionProcessor
   public void handleEvent(ProducerFindingsObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(logEvidence, "logEvidence", "onProducerFindingsObserved", typedEvent);
+    auditInvocation(
+        logEvidence, "logEvidence", "onProducerFindingsObserved", "OnEventHandler", typedEvent);
     isDirty_logEvidence = logEvidence.onProducerFindingsObserved(typedEvent);
+    changedAcc |= isDirty_logEvidence;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     afterEvent();
   }
@@ -5467,113 +6029,164 @@ public class SessionProcessor
   public void handleEvent(ProfileApplied typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onProfileApplied", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onProfileApplied(typedEvent);
-    auditInvocation(activeProject, "activeProject", "onProfileApplied", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        activeProject, "activeProject", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_activeProject = activeProject.onProfileApplied(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onProfileApplied", typedEvent);
-    effectOutcomes.onProfileApplied(typedEvent);
-    auditInvocation(openBundle, "openBundle", "onProfileApplied", typedEvent);
+    changedAcc |= isDirty_activeProject;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onProfileApplied(typedEvent);
+    auditInvocation(openBundle, "openBundle", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_openBundle = openBundle.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_openBundle;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onProfileApplied", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onProfileApplied(typedEvent);
-    auditInvocation(settingsReplacement, "settingsReplacement", "onProfileApplied", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        settingsReplacement,
+        "settingsReplacement",
+        "onProfileApplied",
+        "OnEventHandler",
+        typedEvent);
     isDirty_settingsReplacement = settingsReplacement.onProfileApplied(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onProfileApplied", typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(
+        starterProject, "starterProject", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onProfileApplied(typedEvent);
-    auditInvocation(sessionBoundary, "sessionBoundary", "onProfileApplied", typedEvent);
+    changedAcc |= isDirty_starterProject;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onProfileApplied", "OnEventHandler", typedEvent);
     isDirty_sessionBoundary = sessionBoundary.onProfileApplied(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onProfileApplied", typedEvent);
-    projectOutputs.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onProfileApplied(typedEvent);
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(bundleAnchor, "bundleAnchor", "onProfileApplied", typedEvent);
-    bundleAnchor.onProfileApplied(typedEvent);
-    auditInvocation(bundleFlags, "bundleFlags", "onProfileApplied", typedEvent);
-    bundleFlags.onProfileApplied(typedEvent);
-    auditInvocation(designSession, "designSession", "project", typedEvent);
-    designSession.project(typedEvent);
-    auditInvocation(profileOnDisk, "profileOnDisk", "onProfileApplied", typedEvent);
-    profileOnDisk.onProfileApplied(typedEvent);
-    auditInvocation(projectReopenOffer, "projectReopenOffer", "onProfileApplied", typedEvent);
-    projectReopenOffer.onProfileApplied(typedEvent);
+    auditInvocation(bundleAnchor, "bundleAnchor", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= bundleAnchor.onProfileApplied(typedEvent);
+    auditInvocation(bundleFlags, "bundleFlags", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onProfileApplied(typedEvent);
+    auditInvocation(designSession, "designSession", "project", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.project(typedEvent);
+    auditInvocation(
+        profileOnDisk, "profileOnDisk", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onProfileApplied(typedEvent);
+    auditInvocation(
+        projectReopenOffer, "projectReopenOffer", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= projectReopenOffer.onProfileApplied(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProfileLoaded typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onProfileLoaded", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onProfileLoaded", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onProfileLoaded(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onProfileLoaded", typedEvent);
-    effectOutcomes.onProfileLoaded(typedEvent);
-    auditInvocation(openBundle, "openBundle", "onProfileLoaded", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onProfileLoaded", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onProfileLoaded(typedEvent);
+    auditInvocation(openBundle, "openBundle", "onProfileLoaded", "OnEventHandler", typedEvent);
     isDirty_openBundle = openBundle.onProfileLoaded(typedEvent);
+    changedAcc |= isDirty_openBundle;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onProfileLoaded", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onProfileLoaded", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onProfileLoaded(typedEvent);
-    auditInvocation(sessionBoundary, "sessionBoundary", "onProfileLoaded", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onProfileLoaded", "OnEventHandler", typedEvent);
     isDirty_sessionBoundary = sessionBoundary.onProfileLoaded(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5581,92 +6194,97 @@ public class SessionProcessor
   public void handleEvent(ProjectExchangeCreated typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(profileOnDisk, "profileOnDisk", "onExchangeCreated", typedEvent);
-    profileOnDisk.onExchangeCreated(typedEvent);
+    auditInvocation(
+        profileOnDisk, "profileOnDisk", "onExchangeCreated", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onExchangeCreated(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectOutputChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onProjectOutputChanged", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onProjectOutputChanged", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onProjectOutputChanged(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onChange", typedEvent);
-    projectOutputs.onChange(typedEvent);
+    changedAcc |= isDirty_starterProject;
+    auditInvocation(projectOutputs, "projectOutputs", "onChange", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onChange(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectOutputOfferAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectOutputs, "projectOutputs", "onAnswered", typedEvent);
-    projectOutputs.onAnswered(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onAnswered", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onAnswered(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectOutputOpenObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectOutputs, "projectOutputs", "onOpened", typedEvent);
-    projectOutputs.onOpened(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onOpened", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onOpened(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectOutputsBasisObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectOutputs, "projectOutputs", "onBasis", typedEvent);
-    projectOutputs.onBasis(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onBasis", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onBasis(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectOutputsScanned typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectOutputs, "projectOutputs", "onScan", typedEvent);
-    projectOutputs.onScan(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onScan", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onScan(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectProfileChoice typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(profileOnDisk, "profileOnDisk", "onChoice", typedEvent);
-    profileOnDisk.onChoice(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onChoice", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onChoice(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectProfileKept typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(profileOnDisk, "profileOnDisk", "onKept", typedEvent);
-    profileOnDisk.onKept(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onKept", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onKept(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectProfileObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(profileOnDisk, "profileOnDisk", "onObserved", typedEvent);
-    profileOnDisk.onObserved(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onObserved", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onObserved(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectProfileReloaded typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(settingsReplacement, "settingsReplacement", "onReloaded", typedEvent);
+    auditInvocation(
+        settingsReplacement, "settingsReplacement", "onReloaded", "OnEventHandler", typedEvent);
     isDirty_settingsReplacement = settingsReplacement.onReloaded(typedEvent);
-    auditInvocation(profileOnDisk, "profileOnDisk", "onReloaded", typedEvent);
-    profileOnDisk.onReloaded(typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(profileOnDisk, "profileOnDisk", "onReloaded", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onReloaded(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectProfileSetAside typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(profileOnDisk, "profileOnDisk", "onSetAside", typedEvent);
-    profileOnDisk.onSetAside(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onSetAside", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onSetAside(typedEvent);
     afterEvent();
   }
 
@@ -5674,92 +6292,126 @@ public class SessionProcessor
     auditEvent(typedEvent);
     //Default, no filter methods
     auditInvocation(
-        projectReopenOffer, "projectReopenOffer", "onProjectReopenPresented", typedEvent);
-    projectReopenOffer.onProjectReopenPresented(typedEvent);
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onProjectReopenPresented",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onProjectReopenPresented(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectReopenReady typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectReopenOffer, "projectReopenOffer", "onProjectReopenReady", typedEvent);
-    projectReopenOffer.onProjectReopenReady(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onProjectReopenReady",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onProjectReopenReady(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectReopenRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(projectOutputs, "projectOutputs", "onStartup", typedEvent);
-    projectOutputs.onStartup(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onStartup", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onStartup(typedEvent);
     auditInvocation(
-        projectReopenOffer, "projectReopenOffer", "onProjectReopenRequested", typedEvent);
-    projectReopenOffer.onProjectReopenRequested(typedEvent);
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onProjectReopenRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onProjectReopenRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProjectSettingsReplaced typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(settingsReplacement, "settingsReplacement", "onReplaced", typedEvent);
+    auditInvocation(
+        settingsReplacement, "settingsReplacement", "onReplaced", "OnEventHandler", typedEvent);
     isDirty_settingsReplacement = settingsReplacement.onReplaced(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onSettingsReplaced", typedEvent);
-    projectOutputs.onSettingsReplaced(typedEvent);
-    auditInvocation(designSession, "designSession", "settingsReplaced", typedEvent);
-    designSession.settingsReplaced(typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onSettingsReplaced", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onSettingsReplaced(typedEvent);
+    auditInvocation(
+        designSession, "designSession", "settingsReplaced", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.settingsReplaced(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProposalApplyRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onApplyRequested", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onApplyRequested", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onApplyRequested(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(ProposalChecked typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onChecked", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onChecked", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onChecked(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(ProposalDismissed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onDismissed", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onDismissed", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onDismissed(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(ProposalEffectStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onEffectStarted", typedEvent);
-    isDirty_onboardingProposal = onboardingProposal.onEffectStarted(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onEffectStarted", "OnEventHandler", typedEvent);
+    onboardingProposal.onEffectStarted(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ProposalItemAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onItemAnswered", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onItemAnswered", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onItemAnswered(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(ProposalItemApplied typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(localAgentSession, "localAgentSession", "onProposalItemApplied", typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onProposalItemApplied",
+        "OnEventHandler",
+        typedEvent);
     isDirty_localAgentSession = localAgentSession.onProposalItemApplied(typedEvent);
-    auditInvocation(onboardingProposal, "onboardingProposal", "onApplied", typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onApplied", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onApplied(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5767,35 +6419,43 @@ public class SessionProcessor
   public void handleEvent(ProposalItemPreviewed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onPreviewed", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onPreviewed", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onPreviewed(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(ProposalPreviewDone typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onPreviewDone", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onPreviewDone", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onPreviewDone(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(ProposalReceived typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onReceived", typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onReceived", "OnEventHandler", typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onReceived(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(RecordFlagsChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(recordsView, "recordsView", "onRecordFlagsChanged", typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onRecordFlagsChanged", "OnEventHandler", typedEvent);
     isDirty_recordsView = recordsView.onRecordFlagsChanged(typedEvent);
+    changedAcc |= isDirty_recordsView;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5803,11 +6463,13 @@ public class SessionProcessor
   public void handleEvent(RecordsViewInstalled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(recordsView, "recordsView", "onRecordsViewInstalled", typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onRecordsViewInstalled", "OnEventHandler", typedEvent);
     isDirty_recordsView = recordsView.onRecordsViewInstalled(typedEvent);
+    changedAcc |= isDirty_recordsView;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5815,13 +6477,17 @@ public class SessionProcessor
   public void handleEvent(RecordsViewMeasured typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(recordsView, "recordsView", "onRecordsViewMeasured", typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onRecordsViewMeasured", "OnEventHandler", typedEvent);
     isDirty_recordsView = recordsView.onRecordsViewMeasured(typedEvent);
-    auditInvocation(assistantLoop, "assistantLoop", "onRecordsViewMeasured", typedEvent);
+    changedAcc |= isDirty_recordsView;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onRecordsViewMeasured", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onRecordsViewMeasured(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5829,21 +6495,24 @@ public class SessionProcessor
   public void handleEvent(RegisterAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onRegisterAnswered", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegisterAnswered", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onRegisterAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     afterEvent();
   }
 
   public void handleEvent(RestSwitchObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(actionListener, "actionListener", "onRestSwitch", typedEvent);
+    auditInvocation(actionListener, "actionListener", "onRestSwitch", "OnEventHandler", typedEvent);
     isDirty_actionListener = actionListener.onRestSwitch(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onRestSwitch", typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onRestSwitch", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onRestSwitch(typedEvent);
+    changedAcc |= isDirty_aiSetup;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -5851,19 +6520,21 @@ public class SessionProcessor
   public void handleEvent(ReturnToMainOptions typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(startPagePrompt, "startPagePrompt", "onReturnToMainOptions", typedEvent);
-    startPagePrompt.onReturnToMainOptions(typedEvent);
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onReturnToMainOptions", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onReturnToMainOptions(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(ScanScheduled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(logEvidence, "logEvidence", "onScanScheduled", typedEvent);
+    auditInvocation(logEvidence, "logEvidence", "onScanScheduled", "OnEventHandler", typedEvent);
     isDirty_logEvidence = logEvidence.onScanScheduled(typedEvent);
+    changedAcc |= isDirty_logEvidence;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     afterEvent();
   }
@@ -5871,95 +6542,129 @@ public class SessionProcessor
   public void handleEvent(SettingsRestored typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onSettingsRestored", typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onSettingsRestored", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onSettingsRestored(typedEvent);
-    auditInvocation(activeProject, "activeProject", "onSettingsRestored", typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        activeProject, "activeProject", "onSettingsRestored", "OnEventHandler", typedEvent);
     isDirty_activeProject = activeProject.onSettingsRestored(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onSettingsRestored", typedEvent);
-    effectOutcomes.onSettingsRestored(typedEvent);
-    auditInvocation(openBundle, "openBundle", "onSettingsRestored", typedEvent);
+    changedAcc |= isDirty_activeProject;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onSettingsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onSettingsRestored(typedEvent);
+    auditInvocation(openBundle, "openBundle", "onSettingsRestored", "OnEventHandler", typedEvent);
     isDirty_openBundle = openBundle.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_openBundle;
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
-    auditInvocation(assistantLoop, "assistantLoop", "onSettingsRestored", typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onSettingsRestored", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onSettingsRestored(typedEvent);
-    auditInvocation(settingsReplacement, "settingsReplacement", "onSettingsRestored", typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        settingsReplacement,
+        "settingsReplacement",
+        "onSettingsRestored",
+        "OnEventHandler",
+        typedEvent);
     isDirty_settingsReplacement = settingsReplacement.onSettingsRestored(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onSettingsRestored", typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(
+        starterProject, "starterProject", "onSettingsRestored", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onSettingsRestored(typedEvent);
-    auditInvocation(projectOutputs, "projectOutputs", "onClosed", typedEvent);
-    projectOutputs.onClosed(typedEvent);
+    changedAcc |= isDirty_starterProject;
+    auditInvocation(projectOutputs, "projectOutputs", "onClosed", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onClosed(typedEvent);
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
-    auditInvocation(bundleFlags, "bundleFlags", "onSettingsRestored", typedEvent);
-    bundleFlags.onSettingsRestored(typedEvent);
-    auditInvocation(designSession, "designSession", "restored", typedEvent);
-    designSession.restored(typedEvent);
-    auditInvocation(profileOnDisk, "profileOnDisk", "onSettingsRestored", typedEvent);
-    profileOnDisk.onSettingsRestored(typedEvent);
+    auditInvocation(bundleFlags, "bundleFlags", "onSettingsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onSettingsRestored(typedEvent);
+    auditInvocation(designSession, "designSession", "restored", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.restored(typedEvent);
+    auditInvocation(
+        profileOnDisk, "profileOnDisk", "onSettingsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onSettingsRestored(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(SkillsVendored typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onSkillsVendored", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onSkillsVendored", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onSkillsVendored(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(SourceRootsObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(bundleAnchor, "bundleAnchor", "onSourceRootsObserved", typedEvent);
-    bundleAnchor.onSourceRootsObserved(typedEvent);
-    auditInvocation(designSession, "designSession", "roots", typedEvent);
-    designSession.roots(typedEvent);
+    auditInvocation(
+        bundleAnchor, "bundleAnchor", "onSourceRootsObserved", "OnEventHandler", typedEvent);
+    changedAcc |= bundleAnchor.onSourceRootsObserved(typedEvent);
+    auditInvocation(designSession, "designSession", "roots", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.roots(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(StartPageAvailability typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(aiSetup, "aiSetup", "onAvailability", typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onAvailability", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onAvailability(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onAvailability", typedEvent);
-    startPagePrompt.onAvailability(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onAvailability", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onAvailability(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(StartPageEffectStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(startPagePrompt, "startPagePrompt", "onEffectStarted", typedEvent);
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onEffectStarted", "OnEventHandler", typedEvent);
     startPagePrompt.onEffectStarted(typedEvent);
     afterEvent();
   }
@@ -5967,156 +6672,210 @@ public class SessionProcessor
   public void handleEvent(StartPageFlowDone typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onFlowDone", typedEvent);
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onFlowDone", "OnEventHandler", typedEvent);
     isDirty_startPageNoLogHint = startPageNoLogHint.onFlowDone(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onFlowDone", typedEvent);
-    startPagePrompt.onFlowDone(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
+    auditInvocation(startPagePrompt, "startPagePrompt", "onFlowDone", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onFlowDone(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(StartPageNoLogAnswered typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onAnswered", typedEvent);
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onAnswered", "OnEventHandler", typedEvent);
     isDirty_startPageNoLogHint = startPageNoLogHint.onAnswered(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
     afterEvent();
   }
 
   public void handleEvent(StartPagePromptSent typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onSent", typedEvent);
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onSent", "OnEventHandler", typedEvent);
     isDirty_startPageNoLogHint = startPageNoLogHint.onSent(typedEvent);
-    auditInvocation(aiSetup, "aiSetup", "onStartPageSent", typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
+    auditInvocation(aiSetup, "aiSetup", "onStartPageSent", "OnEventHandler", typedEvent);
     isDirty_aiSetup = aiSetup.onStartPageSent(typedEvent);
-    auditInvocation(startPagePrompt, "startPagePrompt", "onSent", typedEvent);
-    startPagePrompt.onSent(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(startPagePrompt, "startPagePrompt", "onSent", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onSent(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(StartPromptPackDropped typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(startPagePrompt, "startPagePrompt", "onPackDropped", typedEvent);
-    startPagePrompt.onPackDropped(typedEvent);
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onPackDropped", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onPackDropped(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(StarterCancelled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onStarterCancelled", typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterCancelled",
+        "OnEventHandler",
+        typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onStarterCancelled(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
     afterEvent();
   }
 
   public void handleEvent(StarterCatalogueObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onCatalogueObserved", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onCatalogueObserved", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onCatalogueObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onChosen", typedEvent);
+    auditInvocation(starterProject, "starterProject", "onChosen", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onChosen(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterConfigured typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onConfigured", typedEvent);
+    auditInvocation(starterProject, "starterProject", "onConfigured", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onConfigured(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterDefaultsObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onStarterDefaults", typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterDefaults",
+        "OnEventHandler",
+        typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onStarterDefaults(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onDefaultsObserved", typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onDefaultsObserved", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onDefaultsObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterDesignOpened typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onDesignOpened", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDesignOpened", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onDesignOpened(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterDestinationChosen typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onDestinationChosen", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDestinationChosen", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onDestinationChosen(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterDirectoryObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onDirectoryObserved", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDirectoryObserved", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onDirectoryObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterDiscoveryObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onDiscoveryObserved", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDiscoveryObserved", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onDiscoveryObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterEffectStarted typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onEffectStarted", typedEvent);
-    isDirty_starterProject = starterProject.onEffectStarted(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onEffectStarted", "OnEventHandler", typedEvent);
+    starterProject.onEffectStarted(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(StarterInstallFailed typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onStarterInstallFailed", typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterInstallFailed",
+        "OnEventHandler",
+        typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onStarterInstallFailed(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onInstallFailed", typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onInstallFailed", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onInstallFailed(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterInstalled typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onInstalled", typedEvent);
+    auditInvocation(starterProject, "starterProject", "onInstalled", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onInstalled(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterMenuRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(starterProject, "starterProject", "onMenuRequested", typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onMenuRequested", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onMenuRequested(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StarterProjectOpened typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(onboardingProposal, "onboardingProposal", "onStarterProjectOpened", typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterProjectOpened",
+        "OnEventHandler",
+        typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onStarterProjectOpened(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onProjectOpened", typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onProjectOpened", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onProjectOpened(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
@@ -6124,23 +6883,38 @@ public class SessionProcessor
     auditEvent(typedEvent);
     //Default, no filter methods
     auditInvocation(
-        onboardingProposal, "onboardingProposal", "onStarterReviewAnswered", typedEvent);
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterReviewAnswered",
+        "OnEventHandler",
+        typedEvent);
     isDirty_onboardingProposal = onboardingProposal.onStarterReviewAnswered(typedEvent);
-    auditInvocation(starterProject, "starterProject", "onReviewAnswered", typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onReviewAnswered", "OnEventHandler", typedEvent);
     isDirty_starterProject = starterProject.onReviewAnswered(typedEvent);
+    changedAcc |= isDirty_starterProject;
     afterEvent();
   }
 
   public void handleEvent(StatusShown typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(operationGate, "operationGate", "onStatusShown", typedEvent);
+    auditInvocation(operationGate, "operationGate", "onStatusShown", "OnEventHandler", typedEvent);
     isDirty_operationGate = operationGate.onStatusShown(typedEvent);
-    auditInvocation(effectOutcomes, "effectOutcomes", "onStatusShown", typedEvent);
-    effectOutcomes.onStatusShown(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onStatusShown", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onStatusShown(typedEvent);
     if (guardCheck_auditInstallation()) {
-      auditInvocation(auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+      auditInvocation(
+          auditInstallation,
+          "auditInstallation",
+          "recomputeOnStateChange",
+          "OnTrigger",
+          typedEvent);
       isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+      changedAcc |= isDirty_auditInstallation;
     }
     commonDispatchTail_1(typedEvent);
     afterEvent();
@@ -6149,11 +6923,13 @@ public class SessionProcessor
   public void handleEvent(TimeOrderObserved typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(logEvidence, "logEvidence", "onTimeOrderObserved", typedEvent);
+    auditInvocation(
+        logEvidence, "logEvidence", "onTimeOrderObserved", "OnEventHandler", typedEvent);
     isDirty_logEvidence = logEvidence.onTimeOrderObserved(typedEvent);
+    changedAcc |= isDirty_logEvidence;
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     afterEvent();
   }
@@ -6161,15 +6937,20 @@ public class SessionProcessor
   public void handleEvent(ViewFilterChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(pairingQualifier, "pairingQualifier", "onViewFilterChanged", typedEvent);
-    pairingQualifier.onViewFilterChanged(typedEvent);
-    auditInvocation(recordsView, "recordsView", "onViewFilterChanged", typedEvent);
+    auditInvocation(
+        pairingQualifier, "pairingQualifier", "onViewFilterChanged", "OnEventHandler", typedEvent);
+    changedAcc |= pairingQualifier.onViewFilterChanged(typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onViewFilterChanged", "OnEventHandler", typedEvent);
     isDirty_recordsView = recordsView.onViewFilterChanged(typedEvent);
-    auditInvocation(assistantLoop, "assistantLoop", "onViewFilterChanged", typedEvent);
+    changedAcc |= isDirty_recordsView;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onViewFilterChanged", "OnEventHandler", typedEvent);
     isDirty_assistantLoop = assistantLoop.onViewFilterChanged(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
     afterEvent();
   }
@@ -6177,7 +6958,8 @@ public class SessionProcessor
   public void handleEvent(WalkAcknowledged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkAcknowledged", typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkAcknowledged", "OnEventHandler", typedEvent);
     walkPlayback.onWalkAcknowledged(typedEvent);
     afterEvent();
   }
@@ -6185,106 +6967,117 @@ public class SessionProcessor
   public void handleEvent(WalkDefinitionChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkDefinitionChanged", typedEvent);
-    walkPlayback.onWalkDefinitionChanged(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkDefinitionChanged", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkDefinitionChanged(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkEndRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkEndRequested", typedEvent);
-    walkPlayback.onWalkEndRequested(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkEndRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkEndRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkNavigated typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkNavigated", typedEvent);
-    walkPlayback.onWalkNavigated(typedEvent);
+    auditInvocation(walkPlayback, "walkPlayback", "onWalkNavigated", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkNavigated(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkPlayRequested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkPlayRequested", typedEvent);
-    walkPlayback.onWalkPlayRequested(typedEvent);
-    auditInvocation(projectReopenOffer, "projectReopenOffer", "onWalkPlayRequested", typedEvent);
-    projectReopenOffer.onWalkPlayRequested(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkPlayRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkPlayRequested(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onWalkPlayRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onWalkPlayRequested(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkStepPrepared typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkStepPrepared", typedEvent);
-    walkPlayback.onWalkStepPrepared(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkStepPrepared", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkStepPrepared(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkTargetsLit typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkTargetsLit", typedEvent);
-    walkPlayback.onWalkTargetsLit(typedEvent);
+    auditInvocation(walkPlayback, "walkPlayback", "onWalkTargetsLit", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkTargetsLit(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkViewApplied typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkViewApplied", typedEvent);
-    walkPlayback.onWalkViewApplied(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkViewApplied", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkViewApplied(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(WalkViewChanged typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(walkPlayback, "walkPlayback", "onWalkViewChanged", typedEvent);
-    walkPlayback.onWalkViewChanged(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkViewChanged", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkViewChanged(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(Activated typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(sessionRecovery, "sessionRecovery", "activate", typedEvent);
-    sessionRecovery.activate(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "activate", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.activate(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(Checked typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(sessionRecovery, "sessionRecovery", "checked", typedEvent);
-    sessionRecovery.checked(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "checked", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.checked(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(Finished typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(sessionRecovery, "sessionRecovery", "finished", typedEvent);
-    sessionRecovery.finished(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "finished", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.finished(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(OfferLoaded typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(sessionRecovery, "sessionRecovery", "offer", typedEvent);
-    sessionRecovery.offer(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "offer", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.offer(typedEvent);
     afterEvent();
   }
 
   public void handleEvent(Requested typedEvent) {
     auditEvent(typedEvent);
     //Default, no filter methods
-    auditInvocation(sessionRecovery, "sessionRecovery", "request", typedEvent);
-    sessionRecovery.request(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "request", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.request(typedEvent);
     afterEvent();
   }
   //EVENT DISPATCH - END
@@ -6293,32 +7086,37 @@ public class SessionProcessor
 
   private void commonDispatchTail_1(Object typedEvent) {
     if (guardCheck_logEvidence()) {
-      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", typedEvent);
+      auditInvocation(logEvidence, "logEvidence", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_logEvidence = logEvidence.onOpenLogChanged();
+      changedAcc |= isDirty_logEvidence;
     }
     if (guardCheck_pairing()) {
-      auditInvocation(pairing, "pairing", "recomputeOnStateChange", typedEvent);
+      auditInvocation(pairing, "pairing", "recomputeOnStateChange", "OnTrigger", typedEvent);
       isDirty_pairing = pairing.recomputeOnStateChange();
+      changedAcc |= isDirty_pairing;
     }
     if (guardCheck_coverageClaim()) {
-      auditInvocation(coverageClaim, "coverageClaim", "recomputeOnStateChange", typedEvent);
-      coverageClaim.recomputeOnStateChange();
+      auditInvocation(
+          coverageClaim, "coverageClaim", "recomputeOnStateChange", "OnTrigger", typedEvent);
+      changedAcc |= coverageClaim.recomputeOnStateChange();
     }
     if (guardCheck_pairingQualifier()) {
-      auditInvocation(pairingQualifier, "pairingQualifier", "onPairChanged", typedEvent);
-      pairingQualifier.onPairChanged();
+      auditInvocation(
+          pairingQualifier, "pairingQualifier", "onPairChanged", "OnTrigger", typedEvent);
+      changedAcc |= pairingQualifier.onPairChanged();
     }
     if (guardCheck_recordsView()) {
-      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", typedEvent);
+      auditInvocation(recordsView, "recordsView", "onOpenLogChanged", "OnTrigger", typedEvent);
       isDirty_recordsView = recordsView.onOpenLogChanged();
+      changedAcc |= isDirty_recordsView;
     }
     if (guardCheck_statusLine()) {
-      auditInvocation(statusLine, "statusLine", "decide", typedEvent);
-      statusLine.decide();
+      auditInvocation(statusLine, "statusLine", "decide", "OnTrigger", typedEvent);
+      changedAcc |= statusLine.decide();
     }
     if (guardCheck_walkPlayback()) {
-      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", typedEvent);
-      walkPlayback.onLogChanged();
+      auditInvocation(walkPlayback, "walkPlayback", "onLogChanged", "OnTrigger", typedEvent);
+      changedAcc |= walkPlayback.onLogChanged();
     }
   }
   //MERGED DISPATCH HELPERS - END
@@ -6327,10 +7125,12 @@ public class SessionProcessor
   @Override
   public void deRegisterService(com.telamin.fluxtion.runtime.service.Service<?> arg0) {
     beforeServiceCall(
-        "@Override\npublic void deRegisterService(com.telamin.fluxtion.runtime.service.Service<?> arg0)");
-    ExportFunctionAuditEvent typedEvent = functionAudit;
+        "ServiceListener.deRegisterService(Service)", "ServiceListener.deRegisterService(Service)");
     try {
-      auditInvocation(serviceRegistry, "serviceRegistry", "deRegisterService", typedEvent);
+      auditEvent(functionAudit);
+      ExportFunctionAuditEvent typedEvent = functionAudit;
+      auditInvocation(
+          serviceRegistry, "serviceRegistry", "deRegisterService", "ExportService", typedEvent);
       serviceRegistry.deRegisterService(arg0);
       afterServiceCall();
     } catch (Throwable t) {
@@ -6344,10 +7144,12 @@ public class SessionProcessor
   @Override
   public void registerService(com.telamin.fluxtion.runtime.service.Service<?> arg0) {
     beforeServiceCall(
-        "@Override\npublic void registerService(com.telamin.fluxtion.runtime.service.Service<?> arg0)");
-    ExportFunctionAuditEvent typedEvent = functionAudit;
+        "ServiceListener.registerService(Service)", "ServiceListener.registerService(Service)");
     try {
-      auditInvocation(serviceRegistry, "serviceRegistry", "registerService", typedEvent);
+      auditEvent(functionAudit);
+      ExportFunctionAuditEvent typedEvent = functionAudit;
+      auditInvocation(
+          serviceRegistry, "serviceRegistry", "registerService", "ExportService", typedEvent);
       serviceRegistry.registerService(arg0);
       afterServiceCall();
     } catch (Throwable t) {
@@ -6361,1381 +7163,2803 @@ public class SessionProcessor
 
   //EVENT BUFFERING - START
   public void bufferEvent(Object event) {
+    if (processing) {
+      throw new IllegalStateException(
+          closing
+              ? "bufferEvent" + " called from an @AfterFailedEvent method"
+              : "bufferEvent" + " called inside an event cycle of this processor");
+    }
+    if (!buffering) {
+      changedAcc = false;
+    }
     buffering = true;
+    processing = true;
     try {
       if (event instanceof EventLogControlEvent) {
         EventLogControlEvent typedEvent = (EventLogControlEvent) event;
-        auditEvent(typedEvent);
-        auditInvocation(eventLogger, "eventLogger", "calculationLogConfig", typedEvent);
-        eventLogger.calculationLogConfig(typedEvent);
+        bufferEvent_EventLogControlEvent(typedEvent);
       } else if (event instanceof ClockStrategyEvent) {
         ClockStrategyEvent typedEvent = (ClockStrategyEvent) event;
-        auditEvent(typedEvent);
-        auditInvocation(clock, "clock", "setClockStrategy", typedEvent);
-        clock.setClockStrategy(typedEvent);
+        bufferEvent_ClockStrategyEvent(typedEvent);
       } else if (event instanceof Cleared) {
         Cleared typedEvent = (Cleared) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "cleared", typedEvent);
-        designSession.cleared(typedEvent);
+        bufferEvent_Cleared(typedEvent);
       } else if (event instanceof DiscoveryCompleted) {
         DiscoveryCompleted typedEvent = (DiscoveryCompleted) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "discovered", typedEvent);
-        designSession.discovered(typedEvent);
+        bufferEvent_DiscoveryCompleted(typedEvent);
       } else if (event instanceof DiscoveryRequested) {
         DiscoveryRequested typedEvent = (DiscoveryRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "discover", typedEvent);
-        designSession.discover(typedEvent);
+        bufferEvent_DiscoveryRequested(typedEvent);
       } else if (event instanceof FollowReadCompleted) {
         FollowReadCompleted typedEvent = (FollowReadCompleted) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "followed", typedEvent);
-        designSession.followed(typedEvent);
+        bufferEvent_FollowReadCompleted(typedEvent);
       } else if (event instanceof ReadCompleted) {
         ReadCompleted typedEvent = (ReadCompleted) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "read", typedEvent);
-        designSession.read(typedEvent);
+        bufferEvent_ReadCompleted(typedEvent);
       } else if (event instanceof ReadRequested) {
         ReadRequested typedEvent = (ReadRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "requested", typedEvent);
-        designSession.requested(typedEvent);
+        bufferEvent_ReadRequested(typedEvent);
       } else if (event instanceof ResultReadCompleted) {
         ResultReadCompleted typedEvent = (ResultReadCompleted) event;
-        auditEvent(typedEvent);
-        auditInvocation(designSession, "designSession", "result", typedEvent);
-        designSession.result(typedEvent);
+        bufferEvent_ResultReadCompleted(typedEvent);
       } else if (event instanceof ActionListenerConfigured) {
         ActionListenerConfigured typedEvent = (ActionListenerConfigured) event;
-        auditEvent(typedEvent);
-        auditInvocation(actionListener, "actionListener", "onConfigured", typedEvent);
-        isDirty_actionListener = actionListener.onConfigured(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onListenerConfigured", typedEvent);
-        isDirty_aiSetup = aiSetup.onListenerConfigured(typedEvent);
+        bufferEvent_ActionListenerConfigured(typedEvent);
       } else if (event instanceof AiClientsObserved) {
         AiClientsObserved typedEvent = (AiClientsObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onClientsObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onClientsObserved(typedEvent);
+        bufferEvent_AiClientsObserved(typedEvent);
       } else if (event instanceof AiSetupAlsoTurnOffChosen) {
         AiSetupAlsoTurnOffChosen typedEvent = (AiSetupAlsoTurnOffChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onAlsoTurnOff", typedEvent);
-        isDirty_aiSetup = aiSetup.onAlsoTurnOff(typedEvent);
+        bufferEvent_AiSetupAlsoTurnOffChosen(typedEvent);
       } else if (event instanceof AiSetupBack) {
         AiSetupBack typedEvent = (AiSetupBack) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onBack", typedEvent);
-        isDirty_aiSetup = aiSetup.onBack(typedEvent);
+        bufferEvent_AiSetupBack(typedEvent);
       } else if (event instanceof AiSetupBuildModeAnswered) {
         AiSetupBuildModeAnswered typedEvent = (AiSetupBuildModeAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onBuildModeAnswered", typedEvent);
-        isDirty_aiSetup = aiSetup.onBuildModeAnswered(typedEvent);
+        bufferEvent_AiSetupBuildModeAnswered(typedEvent);
       } else if (event instanceof AiSetupCancelled) {
         AiSetupCancelled typedEvent = (AiSetupCancelled) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onCancelled", typedEvent);
-        isDirty_aiSetup = aiSetup.onCancelled(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onSetupCancelled", typedEvent);
-        startPagePrompt.onSetupCancelled(typedEvent);
+        bufferEvent_AiSetupCancelled(typedEvent);
       } else if (event instanceof AiSetupCheckAgain) {
         AiSetupCheckAgain typedEvent = (AiSetupCheckAgain) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onCheckAgain", typedEvent);
-        isDirty_aiSetup = aiSetup.onCheckAgain(typedEvent);
+        bufferEvent_AiSetupCheckAgain(typedEvent);
       } else if (event instanceof AiSetupChoiceMade) {
         AiSetupChoiceMade typedEvent = (AiSetupChoiceMade) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onChoiceMade", typedEvent);
-        isDirty_aiSetup = aiSetup.onChoiceMade(typedEvent);
+        bufferEvent_AiSetupChoiceMade(typedEvent);
       } else if (event instanceof AiSetupClientChosen) {
         AiSetupClientChosen typedEvent = (AiSetupClientChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onClientChosen", typedEvent);
-        isDirty_aiSetup = aiSetup.onClientChosen(typedEvent);
+        bufferEvent_AiSetupClientChosen(typedEvent);
       } else if (event instanceof AiSetupContinue) {
         AiSetupContinue typedEvent = (AiSetupContinue) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onContinue", typedEvent);
-        isDirty_aiSetup = aiSetup.onContinue(typedEvent);
+        bufferEvent_AiSetupContinue(typedEvent);
       } else if (event instanceof AiSetupCopyRequested) {
         AiSetupCopyRequested typedEvent = (AiSetupCopyRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onCopyRequested", typedEvent);
-        isDirty_aiSetup = aiSetup.onCopyRequested(typedEvent);
+        bufferEvent_AiSetupCopyRequested(typedEvent);
       } else if (event instanceof AiSetupFirstRunDismissed) {
         AiSetupFirstRunDismissed typedEvent = (AiSetupFirstRunDismissed) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onFirstRunDismissed", typedEvent);
-        isDirty_aiSetup = aiSetup.onFirstRunDismissed(typedEvent);
+        bufferEvent_AiSetupFirstRunDismissed(typedEvent);
       } else if (event instanceof AiSetupMoreOptions) {
         AiSetupMoreOptions typedEvent = (AiSetupMoreOptions) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onMoreOptions", typedEvent);
-        isDirty_aiSetup = aiSetup.onMoreOptions(typedEvent);
+        bufferEvent_AiSetupMoreOptions(typedEvent);
       } else if (event instanceof AiSetupPostureChosen) {
         AiSetupPostureChosen typedEvent = (AiSetupPostureChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onPostureChosen", typedEvent);
-        isDirty_aiSetup = aiSetup.onPostureChosen(typedEvent);
+        bufferEvent_AiSetupPostureChosen(typedEvent);
       } else if (event instanceof AiSetupRegisterRequested) {
         AiSetupRegisterRequested typedEvent = (AiSetupRegisterRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onRegisterRequested", typedEvent);
-        isDirty_aiSetup = aiSetup.onRegisterRequested(typedEvent);
+        bufferEvent_AiSetupRegisterRequested(typedEvent);
       } else if (event instanceof AiSetupRequested) {
         AiSetupRequested typedEvent = (AiSetupRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onSetupRequested", typedEvent);
-        isDirty_aiSetup = aiSetup.onSetupRequested(typedEvent);
+        bufferEvent_AiSetupRequested(typedEvent);
       } else if (event instanceof AiSetupStartupObserved) {
         AiSetupStartupObserved typedEvent = (AiSetupStartupObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onStartupObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onStartupObserved(typedEvent);
+        bufferEvent_AiSetupStartupObserved(typedEvent);
       } else if (event instanceof AiSetupSuggestedTaken) {
         AiSetupSuggestedTaken typedEvent = (AiSetupSuggestedTaken) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onSuggestedTaken", typedEvent);
-        isDirty_aiSetup = aiSetup.onSuggestedTaken(typedEvent);
+        bufferEvent_AiSetupSuggestedTaken(typedEvent);
       } else if (event instanceof AiSetupTimerFired) {
         AiSetupTimerFired typedEvent = (AiSetupTimerFired) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onTimerFired", typedEvent);
-        isDirty_aiSetup = aiSetup.onTimerFired(typedEvent);
+        bufferEvent_AiSetupTimerFired(typedEvent);
       } else if (event instanceof AssistantActionFinished) {
         AssistantActionFinished typedEvent = (AssistantActionFinished) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onActionFinished", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onActionFinished(typedEvent);
+        bufferEvent_AssistantActionFinished(typedEvent);
       } else if (event instanceof AssistantCancelRequested) {
         AssistantCancelRequested typedEvent = (AssistantCancelRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onCancelRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onCancelRequested(typedEvent);
+        bufferEvent_AssistantCancelRequested(typedEvent);
       } else if (event instanceof AssistantCompletionFailed) {
         AssistantCompletionFailed typedEvent = (AssistantCompletionFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onCompletionFailed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onCompletionFailed(typedEvent);
+        bufferEvent_AssistantCompletionFailed(typedEvent);
       } else if (event instanceof AssistantCompletionReceived) {
         AssistantCompletionReceived typedEvent = (AssistantCompletionReceived) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onCompletionReceived", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onCompletionReceived(typedEvent);
+        bufferEvent_AssistantCompletionReceived(typedEvent);
       } else if (event instanceof AssistantContextFailed) {
         AssistantContextFailed typedEvent = (AssistantContextFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onContextFailed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onContextFailed(typedEvent);
+        bufferEvent_AssistantContextFailed(typedEvent);
       } else if (event instanceof AssistantContextPrepared) {
         AssistantContextPrepared typedEvent = (AssistantContextPrepared) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onContextPrepared", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onContextPrepared(typedEvent);
+        bufferEvent_AssistantContextPrepared(typedEvent);
       } else if (event instanceof AssistantDraftComposed) {
         AssistantDraftComposed typedEvent = (AssistantDraftComposed) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onDraftComposed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onDraftComposed(typedEvent);
+        bufferEvent_AssistantDraftComposed(typedEvent);
       } else if (event instanceof AssistantDraftPending) {
         AssistantDraftPending typedEvent = (AssistantDraftPending) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onDraftPending", typedEvent);
-        isDirty_aiSetup = aiSetup.onDraftPending(typedEvent);
+        bufferEvent_AssistantDraftPending(typedEvent);
       } else if (event instanceof AssistantEffectStarted) {
         AssistantEffectStarted typedEvent = (AssistantEffectStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onEffectStarted", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onEffectStarted(typedEvent);
+        bufferEvent_AssistantEffectStarted(typedEvent);
       } else if (event instanceof AssistantFileExchangeObserved) {
         AssistantFileExchangeObserved typedEvent = (AssistantFileExchangeObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onFileExchange", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onFileExchange(typedEvent);
+        bufferEvent_AssistantFileExchangeObserved(typedEvent);
       } else if (event instanceof AssistantFullProfileAnswered) {
         AssistantFullProfileAnswered typedEvent = (AssistantFullProfileAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onFullProfileAnswered", typedEvent);
-        isDirty_aiSetup = aiSetup.onFullProfileAnswered(typedEvent);
+        bufferEvent_AssistantFullProfileAnswered(typedEvent);
       } else if (event instanceof AssistantHandoffRequested) {
         AssistantHandoffRequested typedEvent = (AssistantHandoffRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onHandoffRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onHandoffRequested(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onAssistantHandoffRequested", typedEvent);
-        walkPlayback.onAssistantHandoffRequested(typedEvent);
+        bufferEvent_AssistantHandoffRequested(typedEvent);
       } else if (event instanceof AssistantHostRequested) {
         AssistantHostRequested typedEvent = (AssistantHostRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onHostRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onHostRequested(typedEvent);
+        bufferEvent_AssistantHostRequested(typedEvent);
       } else if (event instanceof AssistantHostShown) {
         AssistantHostShown typedEvent = (AssistantHostShown) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onHostShown", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onHostShown(typedEvent);
+        bufferEvent_AssistantHostShown(typedEvent);
       } else if (event instanceof AssistantModeChosen) {
         AssistantModeChosen typedEvent = (AssistantModeChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onModeChosen", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onModeChosen(typedEvent);
-        auditInvocation(assistantMode, "assistantMode", "onModeChosen", typedEvent);
-        isDirty_assistantMode = assistantMode.onModeChosen(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onModeChosen", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onModeChosen(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onModeChosen", typedEvent);
-        startPagePrompt.onModeChosen(typedEvent);
+        bufferEvent_AssistantModeChosen(typedEvent);
       } else if (event instanceof AssistantNewChatRequested) {
         AssistantNewChatRequested typedEvent = (AssistantNewChatRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onNewChatRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onNewChatRequested(typedEvent);
+        bufferEvent_AssistantNewChatRequested(typedEvent);
       } else if (event instanceof AssistantOpenApplied) {
         AssistantOpenApplied typedEvent = (AssistantOpenApplied) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onAssistantOpenApplied", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onAssistantOpenApplied(typedEvent);
+        bufferEvent_AssistantOpenApplied(typedEvent);
       } else if (event instanceof AssistantOpenApplyFailed) {
         AssistantOpenApplyFailed typedEvent = (AssistantOpenApplyFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onAssistantOpenApplyFailed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onAssistantOpenApplyFailed(typedEvent);
+        bufferEvent_AssistantOpenApplyFailed(typedEvent);
       } else if (event instanceof AssistantProfileApplied) {
         AssistantProfileApplied typedEvent = (AssistantProfileApplied) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onProfileApplied", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onProfileApplied(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onProfileApplied", typedEvent);
-        isDirty_aiSetup = aiSetup.onProfileApplied(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onProfileApplied", typedEvent);
-        startPagePrompt.onProfileApplied(typedEvent);
+        bufferEvent_AssistantProfileApplied(typedEvent);
       } else if (event instanceof AssistantProfileChosen) {
         AssistantProfileChosen typedEvent = (AssistantProfileChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onProfileChosen", typedEvent);
-        isDirty_aiSetup = aiSetup.onProfileChosen(typedEvent);
+        bufferEvent_AssistantProfileChosen(typedEvent);
       } else if (event instanceof AssistantProfileObserved) {
         AssistantProfileObserved typedEvent = (AssistantProfileObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onProfileObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onProfileObserved(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onProfileObserved", typedEvent);
-        startPagePrompt.onProfileObserved(typedEvent);
+        bufferEvent_AssistantProfileObserved(typedEvent);
       } else if (event instanceof AssistantProfilesShown) {
         AssistantProfilesShown typedEvent = (AssistantProfilesShown) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onProfilesShown", typedEvent);
-        isDirty_aiSetup = aiSetup.onProfilesShown(typedEvent);
+        bufferEvent_AssistantProfilesShown(typedEvent);
       } else if (event instanceof AssistantSendRequested) {
         AssistantSendRequested typedEvent = (AssistantSendRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onSendRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onSendRequested(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onAssistantSend", typedEvent);
-        isDirty_aiSetup = aiSetup.onAssistantSend(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onAssistantSendRequested", typedEvent);
-        walkPlayback.onAssistantSendRequested(typedEvent);
+        bufferEvent_AssistantSendRequested(typedEvent);
       } else if (event instanceof AssistantTabShown) {
         AssistantTabShown typedEvent = (AssistantTabShown) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onAssistantTabShown", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onAssistantTabShown(typedEvent);
+        bufferEvent_AssistantTabShown(typedEvent);
       } else if (event instanceof BridgeObserved) {
         BridgeObserved typedEvent = (BridgeObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onBridgeObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onBridgeObserved(typedEvent);
+        bufferEvent_BridgeObserved(typedEvent);
       } else if (event instanceof BundleCaptureRequested) {
         BundleCaptureRequested typedEvent = (BundleCaptureRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(evidenceCapture, "evidenceCapture", "onBundleCaptureRequested", typedEvent);
-        evidenceCapture.onBundleCaptureRequested(typedEvent);
+        bufferEvent_BundleCaptureRequested(typedEvent);
       } else if (event instanceof BundleDeleted) {
         BundleDeleted typedEvent = (BundleDeleted) event;
-        auditEvent(typedEvent);
-        auditInvocation(evidenceCapture, "evidenceCapture", "onBundleDeleted", typedEvent);
-        evidenceCapture.onBundleDeleted(typedEvent);
+        bufferEvent_BundleDeleted(typedEvent);
       } else if (event instanceof BundleFlagsRestored) {
         BundleFlagsRestored typedEvent = (BundleFlagsRestored) event;
-        auditEvent(typedEvent);
-        auditInvocation(bundleFlags, "bundleFlags", "onBundleFlagsRestored", typedEvent);
-        bundleFlags.onBundleFlagsRestored(typedEvent);
+        bufferEvent_BundleFlagsRestored(typedEvent);
       } else if (event instanceof BundleRootsRestored) {
         BundleRootsRestored typedEvent = (BundleRootsRestored) event;
-        auditEvent(typedEvent);
-        auditInvocation(bundleAnchor, "bundleAnchor", "onBundleRootsRestored", typedEvent);
-        bundleAnchor.onBundleRootsRestored(typedEvent);
+        bufferEvent_BundleRootsRestored(typedEvent);
       } else if (event instanceof BundleWriteFailed) {
         BundleWriteFailed typedEvent = (BundleWriteFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(evidenceCapture, "evidenceCapture", "onBundleWriteFailed", typedEvent);
-        evidenceCapture.onBundleWriteFailed(typedEvent);
+        bufferEvent_BundleWriteFailed(typedEvent);
       } else if (event instanceof BundleWritten) {
         BundleWritten typedEvent = (BundleWritten) event;
-        auditEvent(typedEvent);
-        auditInvocation(evidenceCapture, "evidenceCapture", "onBundleWritten", typedEvent);
-        evidenceCapture.onBundleWritten(typedEvent);
+        bufferEvent_BundleWritten(typedEvent);
       } else if (event instanceof CanvasLeftAssistant) {
         CanvasLeftAssistant typedEvent = (CanvasLeftAssistant) event;
-        auditEvent(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onCanvasLeftAssistant", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onCanvasLeftAssistant(typedEvent);
+        bufferEvent_CanvasLeftAssistant(typedEvent);
       } else if (event instanceof CaptureStarted) {
         CaptureStarted typedEvent = (CaptureStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(evidenceCapture, "evidenceCapture", "onCaptureStarted", typedEvent);
-        evidenceCapture.onCaptureStarted(typedEvent);
+        bufferEvent_CaptureStarted(typedEvent);
       } else if (event instanceof ClaudeAuthObserved) {
         ClaudeAuthObserved typedEvent = (ClaudeAuthObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onClaudeAuthObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onClaudeAuthObserved(typedEvent);
+        bufferEvent_ClaudeAuthObserved(typedEvent);
       } else if (event instanceof ClaudeObserved) {
         ClaudeObserved typedEvent = (ClaudeObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onClaudeObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onClaudeObserved(typedEvent);
+        bufferEvent_ClaudeObserved(typedEvent);
       } else if (event instanceof CloseRequested) {
         CloseRequested typedEvent = (CloseRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onCloseRequested", typedEvent);
-        isDirty_operationGate = operationGate.onCloseRequested(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onCloseRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onCloseRequested(typedEvent);
+        bufferEvent_CloseRequested(typedEvent);
       } else if (event instanceof DraftPlaced) {
         DraftPlaced typedEvent = (DraftPlaced) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onDraftPlaced", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onDraftPlaced(typedEvent);
+        bufferEvent_DraftPlaced(typedEvent);
       } else if (event instanceof EffectFailed) {
         EffectFailed typedEvent = (EffectFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onEffectFailed", typedEvent);
-        isDirty_operationGate = operationGate.onEffectFailed(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onEffectFailed", typedEvent);
-        effectOutcomes.onEffectFailed(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onEffectFailed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onEffectFailed(typedEvent);
-        auditInvocation(sessionBoundary, "sessionBoundary", "onEffectFailed", typedEvent);
-        isDirty_sessionBoundary = sessionBoundary.onEffectFailed(typedEvent);
+        bufferEvent_EffectFailed(typedEvent);
       } else if (event instanceof ExampleDeadlinePassed) {
         ExampleDeadlinePassed typedEvent = (ExampleDeadlinePassed) event;
-        auditEvent(typedEvent);
-        auditInvocation(exampleDownload, "exampleDownload", "onDeadline", typedEvent);
-        exampleDownload.onDeadline(typedEvent);
+        bufferEvent_ExampleDeadlinePassed(typedEvent);
       } else if (event instanceof ExampleDownloadConfirmed) {
         ExampleDownloadConfirmed typedEvent = (ExampleDownloadConfirmed) event;
-        auditEvent(typedEvent);
-        auditInvocation(exampleDownload, "exampleDownload", "onConfirmed", typedEvent);
-        exampleDownload.onConfirmed(typedEvent);
+        bufferEvent_ExampleDownloadConfirmed(typedEvent);
       } else if (event instanceof ExampleDownloadRequested) {
         ExampleDownloadRequested typedEvent = (ExampleDownloadRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(exampleDownload, "exampleDownload", "onRequested", typedEvent);
-        exampleDownload.onRequested(typedEvent);
+        bufferEvent_ExampleDownloadRequested(typedEvent);
       } else if (event instanceof ExampleEffectStarted) {
         ExampleEffectStarted typedEvent = (ExampleEffectStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(exampleDownload, "exampleDownload", "onEffectStarted", typedEvent);
-        exampleDownload.onEffectStarted(typedEvent);
+        bufferEvent_ExampleEffectStarted(typedEvent);
       } else if (event instanceof ExampleFetched) {
         ExampleFetched typedEvent = (ExampleFetched) event;
-        auditEvent(typedEvent);
-        auditInvocation(exampleDownload, "exampleDownload", "onFetched", typedEvent);
-        exampleDownload.onFetched(typedEvent);
+        bufferEvent_ExampleFetched(typedEvent);
       } else if (event instanceof ExampleUnpacked) {
         ExampleUnpacked typedEvent = (ExampleUnpacked) event;
-        auditEvent(typedEvent);
-        auditInvocation(exampleDownload, "exampleDownload", "onUnpacked", typedEvent);
-        exampleDownload.onUnpacked(typedEvent);
+        bufferEvent_ExampleUnpacked(typedEvent);
       } else if (event instanceof ExternalAccessAnswered) {
         ExternalAccessAnswered typedEvent = (ExternalAccessAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(actionListener, "actionListener", "onExternalAccessAnswered", typedEvent);
-        isDirty_actionListener = actionListener.onExternalAccessAnswered(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onExternalAccessAnswered", typedEvent);
-        isDirty_aiSetup = aiSetup.onExternalAccessAnswered(typedEvent);
+        bufferEvent_ExternalAccessAnswered(typedEvent);
       } else if (event instanceof ExternalAccessChosen) {
         ExternalAccessChosen typedEvent = (ExternalAccessChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(actionListener, "actionListener", "onExternalChosen", typedEvent);
-        isDirty_actionListener = actionListener.onExternalChosen(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onExternalChosen", typedEvent);
-        isDirty_aiSetup = aiSetup.onExternalChosen(typedEvent);
+        bufferEvent_ExternalAccessChosen(typedEvent);
       } else if (event instanceof ExternalAccessRequested) {
         ExternalAccessRequested typedEvent = (ExternalAccessRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(actionListener, "actionListener", "onExternalAccessRequested", typedEvent);
-        isDirty_actionListener = actionListener.onExternalAccessRequested(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onExternalAccessRequested", typedEvent);
-        isDirty_aiSetup = aiSetup.onExternalAccessRequested(typedEvent);
+        bufferEvent_ExternalAccessRequested(typedEvent);
       } else if (event instanceof ExternalClientSeen) {
         ExternalClientSeen typedEvent = (ExternalClientSeen) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onClientSeen", typedEvent);
-        isDirty_aiSetup = aiSetup.onClientSeen(typedEvent);
+        bufferEvent_ExternalClientSeen(typedEvent);
       } else if (event instanceof FollowSet) {
         FollowSet typedEvent = (FollowSet) event;
-        auditEvent(typedEvent);
-        auditInvocation(evidenceCapture, "evidenceCapture", "onFollowSet", typedEvent);
-        evidenceCapture.onFollowSet(typedEvent);
+        bufferEvent_FollowSet(typedEvent);
       } else if (event instanceof FollowToggled) {
         FollowToggled typedEvent = (FollowToggled) event;
-        auditEvent(typedEvent);
-        auditInvocation(openLog, "openLog", "onFollowToggled", typedEvent);
-        isDirty_openLog = openLog.onFollowToggled(typedEvent);
+        bufferEvent_FollowToggled(typedEvent);
       } else if (event instanceof GraphCleared) {
         GraphCleared typedEvent = (GraphCleared) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onGraphCleared", typedEvent);
-        isDirty_operationGate = operationGate.onGraphCleared(typedEvent);
-        auditInvocation(openGraph, "openGraph", "onGraphCleared", typedEvent);
-        isDirty_openGraph = openGraph.onGraphCleared(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onGraphCleared", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onGraphCleared(typedEvent);
+        bufferEvent_GraphCleared(typedEvent);
       } else if (event instanceof GraphClosed) {
         GraphClosed typedEvent = (GraphClosed) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onGraphClosed", typedEvent);
-        isDirty_operationGate = operationGate.onGraphClosed(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onGraphClosed", typedEvent);
-        effectOutcomes.onGraphClosed(typedEvent);
-        auditInvocation(openGraph, "openGraph", "onGraphClosed", typedEvent);
-        isDirty_openGraph = openGraph.onGraphClosed(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onGraphClosed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onGraphClosed(typedEvent);
+        bufferEvent_GraphClosed(typedEvent);
       } else if (event instanceof GraphOpened) {
         GraphOpened typedEvent = (GraphOpened) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onGraphOpened", typedEvent);
-        isDirty_operationGate = operationGate.onGraphOpened(typedEvent);
-        auditInvocation(openGraph, "openGraph", "onGraphOpened", typedEvent);
-        isDirty_openGraph = openGraph.onGraphOpened(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onGraphOpened", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onGraphOpened(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onGraphOpened", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onGraphOpened(typedEvent);
-        auditInvocation(projectReopenOffer, "projectReopenOffer", "onGraphOpened", typedEvent);
-        projectReopenOffer.onGraphOpened(typedEvent);
+        bufferEvent_GraphOpened(typedEvent);
       } else if (event instanceof HostedCallAbandoned) {
         HostedCallAbandoned typedEvent = (HostedCallAbandoned) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentPermission, "localAgentPermission", "onHostedCallAbandoned", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onHostedCallAbandoned(typedEvent);
+        bufferEvent_HostedCallAbandoned(typedEvent);
       } else if (event instanceof HostedCallPresented) {
         HostedCallPresented typedEvent = (HostedCallPresented) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onHostedCall", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onHostedCall(typedEvent);
+        bufferEvent_HostedCallPresented(typedEvent);
       } else if (event instanceof HostedCallRefusedByServer) {
         HostedCallRefusedByServer typedEvent = (HostedCallRefusedByServer) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentSession, "localAgentSession", "onHostedRefusedByServer", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onHostedRefusedByServer(typedEvent);
+        bufferEvent_HostedCallRefusedByServer(typedEvent);
       } else if (event instanceof HostedProjectOutputOpened) {
         HostedProjectOutputOpened typedEvent = (HostedProjectOutputOpened) event;
-        auditEvent(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onHostedOpened", typedEvent);
-        projectOutputs.onHostedOpened(typedEvent);
+        bufferEvent_HostedProjectOutputOpened(typedEvent);
       } else if (event instanceof HostedReportApplyRequested) {
         HostedReportApplyRequested typedEvent = (HostedReportApplyRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentPermission, "localAgentPermission", "onHostedReportApply", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onHostedReportApply(typedEvent);
+        bufferEvent_HostedReportApplyRequested(typedEvent);
       } else if (event instanceof HostedReportWritten) {
         HostedReportWritten typedEvent = (HostedReportWritten) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentPermission, "localAgentPermission", "onHostedReportWritten", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onHostedReportWritten(typedEvent);
+        bufferEvent_HostedReportWritten(typedEvent);
       } else if (event instanceof LocalAgentActivityAcknowledged) {
         LocalAgentActivityAcknowledged typedEvent = (LocalAgentActivityAcknowledged) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentSession, "localAgentSession", "onActivityAcknowledged", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onActivityAcknowledged(typedEvent);
+        bufferEvent_LocalAgentActivityAcknowledged(typedEvent);
       } else if (event instanceof LocalAgentActivityTick) {
         LocalAgentActivityTick typedEvent = (LocalAgentActivityTick) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onActivityTick", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onActivityTick(typedEvent);
+        bufferEvent_LocalAgentActivityTick(typedEvent);
       } else if (event instanceof LocalAgentAskAgainRequested) {
         LocalAgentAskAgainRequested typedEvent = (LocalAgentAskAgainRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onAskAgain", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onAskAgain(typedEvent);
+        bufferEvent_LocalAgentAskAgainRequested(typedEvent);
       } else if (event instanceof LocalAgentBridgeServed) {
         LocalAgentBridgeServed typedEvent = (LocalAgentBridgeServed) event;
-        auditEvent(typedEvent);
-        auditInvocation(actionListener, "actionListener", "onBridgeServed", typedEvent);
-        isDirty_actionListener = actionListener.onBridgeServed(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onBridgeServed", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onBridgeServed(typedEvent);
+        bufferEvent_LocalAgentBridgeServed(typedEvent);
       } else if (event instanceof LocalAgentCallAdmissionRequested) {
         LocalAgentCallAdmissionRequested typedEvent = (LocalAgentCallAdmissionRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onCallAdmission", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onCallAdmission(typedEvent);
+        bufferEvent_LocalAgentCallAdmissionRequested(typedEvent);
       } else if (event instanceof LocalAgentConsentChanged) {
         LocalAgentConsentChanged typedEvent = (LocalAgentConsentChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentPermission, "localAgentPermission", "onConsentChanged", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onConsentChanged(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onConsentChanged", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onConsentChanged(typedEvent);
+        bufferEvent_LocalAgentConsentChanged(typedEvent);
       } else if (event instanceof LocalAgentCostObserved) {
         LocalAgentCostObserved typedEvent = (LocalAgentCostObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onCostObserved", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onCostObserved(typedEvent);
+        bufferEvent_LocalAgentCostObserved(typedEvent);
       } else if (event instanceof LocalAgentDiagnostics) {
         LocalAgentDiagnostics typedEvent = (LocalAgentDiagnostics) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onDiagnostics", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onDiagnostics(typedEvent);
+        bufferEvent_LocalAgentDiagnostics(typedEvent);
       } else if (event instanceof LocalAgentDraftComposed) {
         LocalAgentDraftComposed typedEvent = (LocalAgentDraftComposed) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onDraftComposed", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onDraftComposed(typedEvent);
+        bufferEvent_LocalAgentDraftComposed(typedEvent);
       } else if (event instanceof LocalAgentEffectStarted) {
         LocalAgentEffectStarted typedEvent = (LocalAgentEffectStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onEffectStarted", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onEffectStarted(typedEvent);
+        bufferEvent_LocalAgentEffectStarted(typedEvent);
       } else if (event instanceof LocalAgentExited) {
         LocalAgentExited typedEvent = (LocalAgentExited) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onExited", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onExited(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onExited", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onExited(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onExited", typedEvent);
-        projectOutputs.onExited(typedEvent);
+        bufferEvent_LocalAgentExited(typedEvent);
       } else if (event instanceof LocalAgentFolderAnswered) {
         LocalAgentFolderAnswered typedEvent = (LocalAgentFolderAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onFolderAnswered", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onFolderAnswered(typedEvent);
+        bufferEvent_LocalAgentFolderAnswered(typedEvent);
       } else if (event instanceof LocalAgentGrantExpired) {
         LocalAgentGrantExpired typedEvent = (LocalAgentGrantExpired) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onGrantExpired", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onGrantExpired(typedEvent);
+        bufferEvent_LocalAgentGrantExpired(typedEvent);
       } else if (event instanceof LocalAgentHookObserved) {
         LocalAgentHookObserved typedEvent = (LocalAgentHookObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onHookObserved", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onHookObserved(typedEvent);
+        bufferEvent_LocalAgentHookObserved(typedEvent);
       } else if (event instanceof LocalAgentInitObserved) {
         LocalAgentInitObserved typedEvent = (LocalAgentInitObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onInitObserved", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onInitObserved(typedEvent);
+        bufferEvent_LocalAgentInitObserved(typedEvent);
       } else if (event instanceof LocalAgentInitialized) {
         LocalAgentInitialized typedEvent = (LocalAgentInitialized) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onInitialized", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onInitialized(typedEvent);
+        bufferEvent_LocalAgentInitialized(typedEvent);
       } else if (event instanceof LocalAgentInterruptAcked) {
         LocalAgentInterruptAcked typedEvent = (LocalAgentInterruptAcked) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onInterruptAcked", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onInterruptAcked(typedEvent);
+        bufferEvent_LocalAgentInterruptAcked(typedEvent);
       } else if (event instanceof LocalAgentModeObserved) {
         LocalAgentModeObserved typedEvent = (LocalAgentModeObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onModeObserved", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onModeObserved(typedEvent);
+        bufferEvent_LocalAgentModeObserved(typedEvent);
       } else if (event instanceof LocalAgentNewChatRequested) {
         LocalAgentNewChatRequested typedEvent = (LocalAgentNewChatRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onNewChat", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onNewChat(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onNewChatRequested", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onNewChatRequested(typedEvent);
+        bufferEvent_LocalAgentNewChatRequested(typedEvent);
       } else if (event instanceof LocalAgentNoted) {
         LocalAgentNoted typedEvent = (LocalAgentNoted) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onNoted", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onNoted(typedEvent);
+        bufferEvent_LocalAgentNoted(typedEvent);
       } else if (event instanceof LocalAgentPermissionAnswered) {
         LocalAgentPermissionAnswered typedEvent = (LocalAgentPermissionAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onAnswered", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onAnswered(typedEvent);
+        bufferEvent_LocalAgentPermissionAnswered(typedEvent);
       } else if (event instanceof LocalAgentPermissionCancelled) {
         LocalAgentPermissionCancelled typedEvent = (LocalAgentPermissionCancelled) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onCancelled", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onCancelled(typedEvent);
+        bufferEvent_LocalAgentPermissionCancelled(typedEvent);
       } else if (event instanceof LocalAgentPermissionChosen) {
         LocalAgentPermissionChosen typedEvent = (LocalAgentPermissionChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onChosen", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onChosen(typedEvent);
+        bufferEvent_LocalAgentPermissionChosen(typedEvent);
       } else if (event instanceof LocalAgentPermissionDeadline) {
         LocalAgentPermissionDeadline typedEvent = (LocalAgentPermissionDeadline) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onDeadline", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onDeadline(typedEvent);
+        bufferEvent_LocalAgentPermissionDeadline(typedEvent);
       } else if (event instanceof LocalAgentPermissionRequested) {
         LocalAgentPermissionRequested typedEvent = (LocalAgentPermissionRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onRequested", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onRequested(typedEvent);
+        bufferEvent_LocalAgentPermissionRequested(typedEvent);
       } else if (event instanceof LocalAgentProgressObserved) {
         LocalAgentProgressObserved typedEvent = (LocalAgentProgressObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onProgress", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onProgress(typedEvent);
+        bufferEvent_LocalAgentProgressObserved(typedEvent);
       } else if (event instanceof LocalAgentRestartAnswered) {
         LocalAgentRestartAnswered typedEvent = (LocalAgentRestartAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onRestartAnswered", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onRestartAnswered(typedEvent);
+        bufferEvent_LocalAgentRestartAnswered(typedEvent);
       } else if (event instanceof LocalAgentRestartOfferRequested) {
         LocalAgentRestartOfferRequested typedEvent = (LocalAgentRestartOfferRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentSession, "localAgentSession", "onRestartOfferRequested", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onRestartOfferRequested(typedEvent);
+        bufferEvent_LocalAgentRestartOfferRequested(typedEvent);
       } else if (event instanceof LocalAgentSendRequested) {
         LocalAgentSendRequested typedEvent = (LocalAgentSendRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onSendRequested", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onSendRequested(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onLocalAgentSend", typedEvent);
-        isDirty_aiSetup = aiSetup.onLocalAgentSend(typedEvent);
+        bufferEvent_LocalAgentSendRequested(typedEvent);
       } else if (event instanceof LocalAgentSetupDirectoryChosen) {
         LocalAgentSetupDirectoryChosen typedEvent = (LocalAgentSetupDirectoryChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentSession, "localAgentSession", "onSetupDirectoryChosen", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onSetupDirectoryChosen(typedEvent);
+        bufferEvent_LocalAgentSetupDirectoryChosen(typedEvent);
       } else if (event instanceof LocalAgentSpawned) {
         LocalAgentSpawned typedEvent = (LocalAgentSpawned) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onSpawned", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onSpawned(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onSpawned", typedEvent);
-        isDirty_starterProject = starterProject.onSpawned(typedEvent);
+        bufferEvent_LocalAgentSpawned(typedEvent);
       } else if (event instanceof LocalAgentStartDeadline) {
         LocalAgentStartDeadline typedEvent = (LocalAgentStartDeadline) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onStartDeadline", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onStartDeadline(typedEvent);
+        bufferEvent_LocalAgentStartDeadline(typedEvent);
       } else if (event instanceof LocalAgentStartRequested) {
         LocalAgentStartRequested typedEvent = (LocalAgentStartRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onStartRequested", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onStartRequested(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onStartRequested", typedEvent);
-        isDirty_aiSetup = aiSetup.onStartRequested(typedEvent);
+        bufferEvent_LocalAgentStartRequested(typedEvent);
       } else if (event instanceof LocalAgentStatusObserved) {
         LocalAgentStatusObserved typedEvent = (LocalAgentStatusObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onStatusObserved", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onStatusObserved(typedEvent);
+        bufferEvent_LocalAgentStatusObserved(typedEvent);
       } else if (event instanceof LocalAgentStopDeadline) {
         LocalAgentStopDeadline typedEvent = (LocalAgentStopDeadline) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onStopDeadline", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onStopDeadline(typedEvent);
+        bufferEvent_LocalAgentStopDeadline(typedEvent);
       } else if (event instanceof LocalAgentStopRequested) {
         LocalAgentStopRequested typedEvent = (LocalAgentStopRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentPermission, "localAgentPermission", "onStopRequested", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onStopRequested(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onStopRequested", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onStopRequested(typedEvent);
+        bufferEvent_LocalAgentStopRequested(typedEvent);
       } else if (event instanceof LocalAgentSwitchChosen) {
         LocalAgentSwitchChosen typedEvent = (LocalAgentSwitchChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onSwitchChosen", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onSwitchChosen(typedEvent);
-        auditInvocation(sessionBoundary, "sessionBoundary", "onSwitchChosen", typedEvent);
-        isDirty_sessionBoundary = sessionBoundary.onSwitchChosen(typedEvent);
+        bufferEvent_LocalAgentSwitchChosen(typedEvent);
       } else if (event instanceof LocalAgentTextUpdated) {
         LocalAgentTextUpdated typedEvent = (LocalAgentTextUpdated) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onTextUpdated", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onTextUpdated(typedEvent);
+        bufferEvent_LocalAgentTextUpdated(typedEvent);
       } else if (event instanceof LocalAgentToolFinished) {
         LocalAgentToolFinished typedEvent = (LocalAgentToolFinished) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onToolFinished", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onToolFinished(typedEvent);
+        bufferEvent_LocalAgentToolFinished(typedEvent);
       } else if (event instanceof LocalAgentToolStarted) {
         LocalAgentToolStarted typedEvent = (LocalAgentToolStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onToolStarted", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onToolStarted(typedEvent);
+        bufferEvent_LocalAgentToolStarted(typedEvent);
       } else if (event instanceof LocalAgentTurnEnded) {
         LocalAgentTurnEnded typedEvent = (LocalAgentTurnEnded) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentPermission, "localAgentPermission", "onTurnEnded", typedEvent);
-        isDirty_localAgentPermission = localAgentPermission.onTurnEnded(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onTurnEnded", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onTurnEnded(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onTurnEnded", typedEvent);
-        projectOutputs.onTurnEnded(typedEvent);
+        bufferEvent_LocalAgentTurnEnded(typedEvent);
       } else if (event instanceof LocalAgentTurnStarted) {
         LocalAgentTurnStarted typedEvent = (LocalAgentTurnStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(localAgentSession, "localAgentSession", "onTurnStarted", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onTurnStarted(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onTurnStarted", typedEvent);
-        projectOutputs.onTurnStarted(typedEvent);
+        bufferEvent_LocalAgentTurnStarted(typedEvent);
       } else if (event instanceof LogAppended) {
         LogAppended typedEvent = (LogAppended) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onLogAppended", typedEvent);
-        isDirty_operationGate = operationGate.onLogAppended(typedEvent);
-        auditInvocation(openLog, "openLog", "onLogAppended", typedEvent);
-        isDirty_openLog = openLog.onLogAppended(typedEvent);
-        auditInvocation(logEvidence, "logEvidence", "onLogAppended", typedEvent);
-        isDirty_logEvidence = logEvidence.onLogAppended(typedEvent);
-        auditInvocation(recordsView, "recordsView", "onLogAppended", typedEvent);
-        isDirty_recordsView = recordsView.onLogAppended(typedEvent);
+        bufferEvent_LogAppended(typedEvent);
       } else if (event instanceof LogCleared) {
         LogCleared typedEvent = (LogCleared) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onLogCleared", typedEvent);
-        isDirty_operationGate = operationGate.onLogCleared(typedEvent);
-        auditInvocation(openLog, "openLog", "onLogCleared", typedEvent);
-        isDirty_openLog = openLog.onLogCleared(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onLogCleared", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onLogCleared(typedEvent);
+        bufferEvent_LogCleared(typedEvent);
       } else if (event instanceof LogClosed) {
         LogClosed typedEvent = (LogClosed) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onLogClosed", typedEvent);
-        isDirty_operationGate = operationGate.onLogClosed(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onLogClosed", typedEvent);
-        effectOutcomes.onLogClosed(typedEvent);
-        auditInvocation(openLog, "openLog", "onLogClosed", typedEvent);
-        isDirty_openLog = openLog.onLogClosed(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onLogClosed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onLogClosed(typedEvent);
+        bufferEvent_LogClosed(typedEvent);
       } else if (event instanceof LogContentObserved) {
         LogContentObserved typedEvent = (LogContentObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(logEvidence, "logEvidence", "onLogContentObserved", typedEvent);
-        isDirty_logEvidence = logEvidence.onLogContentObserved(typedEvent);
+        bufferEvent_LogContentObserved(typedEvent);
       } else if (event instanceof LogIdentityObserved) {
         LogIdentityObserved typedEvent = (LogIdentityObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(openLog, "openLog", "onLogIdentityObserved", typedEvent);
-        isDirty_openLog = openLog.onLogIdentityObserved(typedEvent);
+        bufferEvent_LogIdentityObserved(typedEvent);
       } else if (event instanceof LogOpenFailed) {
         LogOpenFailed typedEvent = (LogOpenFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onLogOpenFailed", typedEvent);
-        isDirty_operationGate = operationGate.onLogOpenFailed(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onLogOpenFailed", typedEvent);
-        effectOutcomes.onLogOpenFailed(typedEvent);
-        auditInvocation(logOpening, "logOpening", "onLogOpenFailed", typedEvent);
-        logOpening.onLogOpenFailed(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onLogOpenFailed", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onLogOpenFailed(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onLogOpenFailed", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onLogOpenFailed(typedEvent);
+        bufferEvent_LogOpenFailed(typedEvent);
       } else if (event instanceof LogOpened) {
         LogOpened typedEvent = (LogOpened) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onLogOpened", typedEvent);
-        isDirty_operationGate = operationGate.onLogOpened(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onLogOpened", typedEvent);
-        effectOutcomes.onLogOpened(typedEvent);
-        auditInvocation(openLog, "openLog", "onLogOpened", typedEvent);
-        isDirty_openLog = openLog.onLogOpened(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onLogOpened", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onLogOpened(typedEvent);
-        auditInvocation(logArrival, "logArrival", "onLogOpened", typedEvent);
-        logArrival.onLogOpened(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onLogOpened", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onLogOpened(typedEvent);
-        auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onLogOpened", typedEvent);
-        isDirty_startPageNoLogHint = startPageNoLogHint.onLogOpened(typedEvent);
-        auditInvocation(bundleFlags, "bundleFlags", "onLogOpened", typedEvent);
-        bundleFlags.onLogOpened(typedEvent);
+        bufferEvent_LogOpened(typedEvent);
       } else if (event instanceof McpReadinessObserved) {
         McpReadinessObserved typedEvent = (McpReadinessObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onReadiness", typedEvent);
-        isDirty_aiSetup = aiSetup.onReadiness(typedEvent);
+        bufferEvent_McpReadinessObserved(typedEvent);
       } else if (event instanceof McpRegistrationChanged) {
         McpRegistrationChanged typedEvent = (McpRegistrationChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onRegistrationChanged", typedEvent);
-        isDirty_aiSetup = aiSetup.onRegistrationChanged(typedEvent);
+        bufferEvent_McpRegistrationChanged(typedEvent);
       } else if (event instanceof McpRegistrationObserved) {
         McpRegistrationObserved typedEvent = (McpRegistrationObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onRegistrationObserved", typedEvent);
-        isDirty_aiSetup = aiSetup.onRegistrationObserved(typedEvent);
+        bufferEvent_McpRegistrationObserved(typedEvent);
       } else if (event instanceof MembershipCompared) {
         MembershipCompared typedEvent = (MembershipCompared) event;
-        auditEvent(typedEvent);
-        auditInvocation(pairingQualifier, "pairingQualifier", "onMembershipCompared", typedEvent);
-        pairingQualifier.onMembershipCompared(typedEvent);
+        bufferEvent_MembershipCompared(typedEvent);
       } else if (event instanceof OpenLogRequested) {
         OpenLogRequested typedEvent = (OpenLogRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onOpenLogRequested", typedEvent);
-        isDirty_operationGate = operationGate.onOpenLogRequested(typedEvent);
-        auditInvocation(logOpening, "logOpening", "onOpenLogRequested", typedEvent);
-        logOpening.onOpenLogRequested(typedEvent);
-        auditInvocation(logArrival, "logArrival", "onOpenLogRequested", typedEvent);
-        logArrival.onOpenLogRequested(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onOpenLogRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onOpenLogRequested(typedEvent);
-        auditInvocation(projectReopenOffer, "projectReopenOffer", "onOpenLogRequested", typedEvent);
-        projectReopenOffer.onOpenLogRequested(typedEvent);
+        bufferEvent_OpenLogRequested(typedEvent);
       } else if (event instanceof OpenProjectRequested) {
         OpenProjectRequested typedEvent = (OpenProjectRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onOpenProjectRequested", typedEvent);
-        isDirty_operationGate = operationGate.onOpenProjectRequested(typedEvent);
-        auditInvocation(openBundle, "openBundle", "onOpenProjectRequested", typedEvent);
-        isDirty_openBundle = openBundle.onOpenProjectRequested(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onOpenProjectRequested", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onOpenProjectRequested(typedEvent);
-        auditInvocation(sessionBoundary, "sessionBoundary", "onOpenProjectRequested", typedEvent);
-        isDirty_sessionBoundary = sessionBoundary.onOpenProjectRequested(typedEvent);
-        auditInvocation(
-            projectReopenOffer, "projectReopenOffer", "onOpenProjectRequested", typedEvent);
-        projectReopenOffer.onOpenProjectRequested(typedEvent);
+        bufferEvent_OpenProjectRequested(typedEvent);
       } else if (event instanceof OpenRequestReceived) {
         OpenRequestReceived typedEvent = (OpenRequestReceived) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            ignoredParameters, "ignoredParameters", "onOpenRequestReceived", typedEvent);
-        ignoredParameters.onOpenRequestReceived(typedEvent);
+        bufferEvent_OpenRequestReceived(typedEvent);
       } else if (event instanceof Pending) {
         Pending typedEvent = (Pending) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onPending", typedEvent);
-        isDirty_operationGate = operationGate.onPending(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onPending", typedEvent);
-        effectOutcomes.onPending(typedEvent);
+        bufferEvent_Pending(typedEvent);
       } else if (event instanceof ProducerFindingsObserved) {
         ProducerFindingsObserved typedEvent = (ProducerFindingsObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(logEvidence, "logEvidence", "onProducerFindingsObserved", typedEvent);
-        isDirty_logEvidence = logEvidence.onProducerFindingsObserved(typedEvent);
+        bufferEvent_ProducerFindingsObserved(typedEvent);
       } else if (event instanceof ProfileApplied) {
         ProfileApplied typedEvent = (ProfileApplied) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onProfileApplied", typedEvent);
-        isDirty_operationGate = operationGate.onProfileApplied(typedEvent);
-        auditInvocation(activeProject, "activeProject", "onProfileApplied", typedEvent);
-        isDirty_activeProject = activeProject.onProfileApplied(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onProfileApplied", typedEvent);
-        effectOutcomes.onProfileApplied(typedEvent);
-        auditInvocation(openBundle, "openBundle", "onProfileApplied", typedEvent);
-        isDirty_openBundle = openBundle.onProfileApplied(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onProfileApplied", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onProfileApplied(typedEvent);
-        auditInvocation(settingsReplacement, "settingsReplacement", "onProfileApplied", typedEvent);
-        isDirty_settingsReplacement = settingsReplacement.onProfileApplied(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onProfileApplied", typedEvent);
-        isDirty_starterProject = starterProject.onProfileApplied(typedEvent);
-        auditInvocation(sessionBoundary, "sessionBoundary", "onProfileApplied", typedEvent);
-        isDirty_sessionBoundary = sessionBoundary.onProfileApplied(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onProfileApplied", typedEvent);
-        projectOutputs.onProfileApplied(typedEvent);
-        auditInvocation(bundleAnchor, "bundleAnchor", "onProfileApplied", typedEvent);
-        bundleAnchor.onProfileApplied(typedEvent);
-        auditInvocation(bundleFlags, "bundleFlags", "onProfileApplied", typedEvent);
-        bundleFlags.onProfileApplied(typedEvent);
-        auditInvocation(designSession, "designSession", "project", typedEvent);
-        designSession.project(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onProfileApplied", typedEvent);
-        profileOnDisk.onProfileApplied(typedEvent);
-        auditInvocation(projectReopenOffer, "projectReopenOffer", "onProfileApplied", typedEvent);
-        projectReopenOffer.onProfileApplied(typedEvent);
+        bufferEvent_ProfileApplied(typedEvent);
       } else if (event instanceof ProfileLoaded) {
         ProfileLoaded typedEvent = (ProfileLoaded) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onProfileLoaded", typedEvent);
-        isDirty_operationGate = operationGate.onProfileLoaded(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onProfileLoaded", typedEvent);
-        effectOutcomes.onProfileLoaded(typedEvent);
-        auditInvocation(openBundle, "openBundle", "onProfileLoaded", typedEvent);
-        isDirty_openBundle = openBundle.onProfileLoaded(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onProfileLoaded", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onProfileLoaded(typedEvent);
-        auditInvocation(sessionBoundary, "sessionBoundary", "onProfileLoaded", typedEvent);
-        isDirty_sessionBoundary = sessionBoundary.onProfileLoaded(typedEvent);
+        bufferEvent_ProfileLoaded(typedEvent);
       } else if (event instanceof ProjectExchangeCreated) {
         ProjectExchangeCreated typedEvent = (ProjectExchangeCreated) event;
-        auditEvent(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onExchangeCreated", typedEvent);
-        profileOnDisk.onExchangeCreated(typedEvent);
+        bufferEvent_ProjectExchangeCreated(typedEvent);
       } else if (event instanceof ProjectOutputChanged) {
         ProjectOutputChanged typedEvent = (ProjectOutputChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onProjectOutputChanged", typedEvent);
-        isDirty_starterProject = starterProject.onProjectOutputChanged(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onChange", typedEvent);
-        projectOutputs.onChange(typedEvent);
+        bufferEvent_ProjectOutputChanged(typedEvent);
       } else if (event instanceof ProjectOutputOfferAnswered) {
         ProjectOutputOfferAnswered typedEvent = (ProjectOutputOfferAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onAnswered", typedEvent);
-        projectOutputs.onAnswered(typedEvent);
+        bufferEvent_ProjectOutputOfferAnswered(typedEvent);
       } else if (event instanceof ProjectOutputOpenObserved) {
         ProjectOutputOpenObserved typedEvent = (ProjectOutputOpenObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onOpened", typedEvent);
-        projectOutputs.onOpened(typedEvent);
+        bufferEvent_ProjectOutputOpenObserved(typedEvent);
       } else if (event instanceof ProjectOutputsBasisObserved) {
         ProjectOutputsBasisObserved typedEvent = (ProjectOutputsBasisObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onBasis", typedEvent);
-        projectOutputs.onBasis(typedEvent);
+        bufferEvent_ProjectOutputsBasisObserved(typedEvent);
       } else if (event instanceof ProjectOutputsScanned) {
         ProjectOutputsScanned typedEvent = (ProjectOutputsScanned) event;
-        auditEvent(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onScan", typedEvent);
-        projectOutputs.onScan(typedEvent);
+        bufferEvent_ProjectOutputsScanned(typedEvent);
       } else if (event instanceof ProjectProfileChoice) {
         ProjectProfileChoice typedEvent = (ProjectProfileChoice) event;
-        auditEvent(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onChoice", typedEvent);
-        profileOnDisk.onChoice(typedEvent);
+        bufferEvent_ProjectProfileChoice(typedEvent);
       } else if (event instanceof ProjectProfileKept) {
         ProjectProfileKept typedEvent = (ProjectProfileKept) event;
-        auditEvent(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onKept", typedEvent);
-        profileOnDisk.onKept(typedEvent);
+        bufferEvent_ProjectProfileKept(typedEvent);
       } else if (event instanceof ProjectProfileObserved) {
         ProjectProfileObserved typedEvent = (ProjectProfileObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onObserved", typedEvent);
-        profileOnDisk.onObserved(typedEvent);
+        bufferEvent_ProjectProfileObserved(typedEvent);
       } else if (event instanceof ProjectProfileReloaded) {
         ProjectProfileReloaded typedEvent = (ProjectProfileReloaded) event;
-        auditEvent(typedEvent);
-        auditInvocation(settingsReplacement, "settingsReplacement", "onReloaded", typedEvent);
-        isDirty_settingsReplacement = settingsReplacement.onReloaded(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onReloaded", typedEvent);
-        profileOnDisk.onReloaded(typedEvent);
+        bufferEvent_ProjectProfileReloaded(typedEvent);
       } else if (event instanceof ProjectProfileSetAside) {
         ProjectProfileSetAside typedEvent = (ProjectProfileSetAside) event;
-        auditEvent(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onSetAside", typedEvent);
-        profileOnDisk.onSetAside(typedEvent);
+        bufferEvent_ProjectProfileSetAside(typedEvent);
       } else if (event instanceof ProjectReopenPresented) {
         ProjectReopenPresented typedEvent = (ProjectReopenPresented) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            projectReopenOffer, "projectReopenOffer", "onProjectReopenPresented", typedEvent);
-        projectReopenOffer.onProjectReopenPresented(typedEvent);
+        bufferEvent_ProjectReopenPresented(typedEvent);
       } else if (event instanceof ProjectReopenReady) {
         ProjectReopenReady typedEvent = (ProjectReopenReady) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            projectReopenOffer, "projectReopenOffer", "onProjectReopenReady", typedEvent);
-        projectReopenOffer.onProjectReopenReady(typedEvent);
+        bufferEvent_ProjectReopenReady(typedEvent);
       } else if (event instanceof ProjectReopenRequested) {
         ProjectReopenRequested typedEvent = (ProjectReopenRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onStartup", typedEvent);
-        projectOutputs.onStartup(typedEvent);
-        auditInvocation(
-            projectReopenOffer, "projectReopenOffer", "onProjectReopenRequested", typedEvent);
-        projectReopenOffer.onProjectReopenRequested(typedEvent);
+        bufferEvent_ProjectReopenRequested(typedEvent);
       } else if (event instanceof ProjectSettingsReplaced) {
         ProjectSettingsReplaced typedEvent = (ProjectSettingsReplaced) event;
-        auditEvent(typedEvent);
-        auditInvocation(settingsReplacement, "settingsReplacement", "onReplaced", typedEvent);
-        isDirty_settingsReplacement = settingsReplacement.onReplaced(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onSettingsReplaced", typedEvent);
-        projectOutputs.onSettingsReplaced(typedEvent);
-        auditInvocation(designSession, "designSession", "settingsReplaced", typedEvent);
-        designSession.settingsReplaced(typedEvent);
+        bufferEvent_ProjectSettingsReplaced(typedEvent);
       } else if (event instanceof ProposalApplyRequested) {
         ProposalApplyRequested typedEvent = (ProposalApplyRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onApplyRequested", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onApplyRequested(typedEvent);
+        bufferEvent_ProposalApplyRequested(typedEvent);
       } else if (event instanceof ProposalChecked) {
         ProposalChecked typedEvent = (ProposalChecked) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onChecked", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onChecked(typedEvent);
+        bufferEvent_ProposalChecked(typedEvent);
       } else if (event instanceof ProposalDismissed) {
         ProposalDismissed typedEvent = (ProposalDismissed) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onDismissed", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onDismissed(typedEvent);
+        bufferEvent_ProposalDismissed(typedEvent);
       } else if (event instanceof ProposalEffectStarted) {
         ProposalEffectStarted typedEvent = (ProposalEffectStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onEffectStarted", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onEffectStarted(typedEvent);
+        bufferEvent_ProposalEffectStarted(typedEvent);
       } else if (event instanceof ProposalItemAnswered) {
         ProposalItemAnswered typedEvent = (ProposalItemAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onItemAnswered", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onItemAnswered(typedEvent);
+        bufferEvent_ProposalItemAnswered(typedEvent);
       } else if (event instanceof ProposalItemApplied) {
         ProposalItemApplied typedEvent = (ProposalItemApplied) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            localAgentSession, "localAgentSession", "onProposalItemApplied", typedEvent);
-        isDirty_localAgentSession = localAgentSession.onProposalItemApplied(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onApplied", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onApplied(typedEvent);
+        bufferEvent_ProposalItemApplied(typedEvent);
       } else if (event instanceof ProposalItemPreviewed) {
         ProposalItemPreviewed typedEvent = (ProposalItemPreviewed) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onPreviewed", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onPreviewed(typedEvent);
+        bufferEvent_ProposalItemPreviewed(typedEvent);
       } else if (event instanceof ProposalPreviewDone) {
         ProposalPreviewDone typedEvent = (ProposalPreviewDone) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onPreviewDone", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onPreviewDone(typedEvent);
+        bufferEvent_ProposalPreviewDone(typedEvent);
       } else if (event instanceof ProposalReceived) {
         ProposalReceived typedEvent = (ProposalReceived) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onReceived", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onReceived(typedEvent);
+        bufferEvent_ProposalReceived(typedEvent);
       } else if (event instanceof RecordFlagsChanged) {
         RecordFlagsChanged typedEvent = (RecordFlagsChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(recordsView, "recordsView", "onRecordFlagsChanged", typedEvent);
-        isDirty_recordsView = recordsView.onRecordFlagsChanged(typedEvent);
+        bufferEvent_RecordFlagsChanged(typedEvent);
       } else if (event instanceof RecordsViewInstalled) {
         RecordsViewInstalled typedEvent = (RecordsViewInstalled) event;
-        auditEvent(typedEvent);
-        auditInvocation(recordsView, "recordsView", "onRecordsViewInstalled", typedEvent);
-        isDirty_recordsView = recordsView.onRecordsViewInstalled(typedEvent);
+        bufferEvent_RecordsViewInstalled(typedEvent);
       } else if (event instanceof RecordsViewMeasured) {
         RecordsViewMeasured typedEvent = (RecordsViewMeasured) event;
-        auditEvent(typedEvent);
-        auditInvocation(recordsView, "recordsView", "onRecordsViewMeasured", typedEvent);
-        isDirty_recordsView = recordsView.onRecordsViewMeasured(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onRecordsViewMeasured", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onRecordsViewMeasured(typedEvent);
+        bufferEvent_RecordsViewMeasured(typedEvent);
       } else if (event instanceof RegisterAnswered) {
         RegisterAnswered typedEvent = (RegisterAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onRegisterAnswered", typedEvent);
-        isDirty_aiSetup = aiSetup.onRegisterAnswered(typedEvent);
+        bufferEvent_RegisterAnswered(typedEvent);
       } else if (event instanceof RestSwitchObserved) {
         RestSwitchObserved typedEvent = (RestSwitchObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(actionListener, "actionListener", "onRestSwitch", typedEvent);
-        isDirty_actionListener = actionListener.onRestSwitch(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onRestSwitch", typedEvent);
-        isDirty_aiSetup = aiSetup.onRestSwitch(typedEvent);
+        bufferEvent_RestSwitchObserved(typedEvent);
       } else if (event instanceof ReturnToMainOptions) {
         ReturnToMainOptions typedEvent = (ReturnToMainOptions) event;
-        auditEvent(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onReturnToMainOptions", typedEvent);
-        startPagePrompt.onReturnToMainOptions(typedEvent);
+        bufferEvent_ReturnToMainOptions(typedEvent);
       } else if (event instanceof ScanScheduled) {
         ScanScheduled typedEvent = (ScanScheduled) event;
-        auditEvent(typedEvent);
-        auditInvocation(logEvidence, "logEvidence", "onScanScheduled", typedEvent);
-        isDirty_logEvidence = logEvidence.onScanScheduled(typedEvent);
+        bufferEvent_ScanScheduled(typedEvent);
       } else if (event instanceof SettingsRestored) {
         SettingsRestored typedEvent = (SettingsRestored) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onSettingsRestored", typedEvent);
-        isDirty_operationGate = operationGate.onSettingsRestored(typedEvent);
-        auditInvocation(activeProject, "activeProject", "onSettingsRestored", typedEvent);
-        isDirty_activeProject = activeProject.onSettingsRestored(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onSettingsRestored", typedEvent);
-        effectOutcomes.onSettingsRestored(typedEvent);
-        auditInvocation(openBundle, "openBundle", "onSettingsRestored", typedEvent);
-        isDirty_openBundle = openBundle.onSettingsRestored(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onSettingsRestored", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onSettingsRestored(typedEvent);
-        auditInvocation(
-            settingsReplacement, "settingsReplacement", "onSettingsRestored", typedEvent);
-        isDirty_settingsReplacement = settingsReplacement.onSettingsRestored(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onSettingsRestored", typedEvent);
-        isDirty_starterProject = starterProject.onSettingsRestored(typedEvent);
-        auditInvocation(projectOutputs, "projectOutputs", "onClosed", typedEvent);
-        projectOutputs.onClosed(typedEvent);
-        auditInvocation(bundleFlags, "bundleFlags", "onSettingsRestored", typedEvent);
-        bundleFlags.onSettingsRestored(typedEvent);
-        auditInvocation(designSession, "designSession", "restored", typedEvent);
-        designSession.restored(typedEvent);
-        auditInvocation(profileOnDisk, "profileOnDisk", "onSettingsRestored", typedEvent);
-        profileOnDisk.onSettingsRestored(typedEvent);
+        bufferEvent_SettingsRestored(typedEvent);
       } else if (event instanceof SkillsVendored) {
         SkillsVendored typedEvent = (SkillsVendored) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onSkillsVendored", typedEvent);
-        isDirty_starterProject = starterProject.onSkillsVendored(typedEvent);
+        bufferEvent_SkillsVendored(typedEvent);
       } else if (event instanceof SourceRootsObserved) {
         SourceRootsObserved typedEvent = (SourceRootsObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(bundleAnchor, "bundleAnchor", "onSourceRootsObserved", typedEvent);
-        bundleAnchor.onSourceRootsObserved(typedEvent);
-        auditInvocation(designSession, "designSession", "roots", typedEvent);
-        designSession.roots(typedEvent);
+        bufferEvent_SourceRootsObserved(typedEvent);
       } else if (event instanceof StartPageAvailability) {
         StartPageAvailability typedEvent = (StartPageAvailability) event;
-        auditEvent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onAvailability", typedEvent);
-        isDirty_aiSetup = aiSetup.onAvailability(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onAvailability", typedEvent);
-        startPagePrompt.onAvailability(typedEvent);
+        bufferEvent_StartPageAvailability(typedEvent);
       } else if (event instanceof StartPageEffectStarted) {
         StartPageEffectStarted typedEvent = (StartPageEffectStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onEffectStarted", typedEvent);
-        startPagePrompt.onEffectStarted(typedEvent);
+        bufferEvent_StartPageEffectStarted(typedEvent);
       } else if (event instanceof StartPageFlowDone) {
         StartPageFlowDone typedEvent = (StartPageFlowDone) event;
-        auditEvent(typedEvent);
-        auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onFlowDone", typedEvent);
-        isDirty_startPageNoLogHint = startPageNoLogHint.onFlowDone(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onFlowDone", typedEvent);
-        startPagePrompt.onFlowDone(typedEvent);
+        bufferEvent_StartPageFlowDone(typedEvent);
       } else if (event instanceof StartPageNoLogAnswered) {
         StartPageNoLogAnswered typedEvent = (StartPageNoLogAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onAnswered", typedEvent);
-        isDirty_startPageNoLogHint = startPageNoLogHint.onAnswered(typedEvent);
+        bufferEvent_StartPageNoLogAnswered(typedEvent);
       } else if (event instanceof StartPagePromptSent) {
         StartPagePromptSent typedEvent = (StartPagePromptSent) event;
-        auditEvent(typedEvent);
-        auditInvocation(startPageNoLogHint, "startPageNoLogHint", "onSent", typedEvent);
-        isDirty_startPageNoLogHint = startPageNoLogHint.onSent(typedEvent);
-        auditInvocation(aiSetup, "aiSetup", "onStartPageSent", typedEvent);
-        isDirty_aiSetup = aiSetup.onStartPageSent(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onSent", typedEvent);
-        startPagePrompt.onSent(typedEvent);
+        bufferEvent_StartPagePromptSent(typedEvent);
       } else if (event instanceof StartPromptPackDropped) {
         StartPromptPackDropped typedEvent = (StartPromptPackDropped) event;
-        auditEvent(typedEvent);
-        auditInvocation(startPagePrompt, "startPagePrompt", "onPackDropped", typedEvent);
-        startPagePrompt.onPackDropped(typedEvent);
+        bufferEvent_StartPromptPackDropped(typedEvent);
       } else if (event instanceof StarterCancelled) {
         StarterCancelled typedEvent = (StarterCancelled) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onStarterCancelled", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onStarterCancelled(typedEvent);
+        bufferEvent_StarterCancelled(typedEvent);
       } else if (event instanceof StarterCatalogueObserved) {
         StarterCatalogueObserved typedEvent = (StarterCatalogueObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onCatalogueObserved", typedEvent);
-        isDirty_starterProject = starterProject.onCatalogueObserved(typedEvent);
+        bufferEvent_StarterCatalogueObserved(typedEvent);
       } else if (event instanceof StarterChosen) {
         StarterChosen typedEvent = (StarterChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onChosen", typedEvent);
-        isDirty_starterProject = starterProject.onChosen(typedEvent);
+        bufferEvent_StarterChosen(typedEvent);
       } else if (event instanceof StarterConfigured) {
         StarterConfigured typedEvent = (StarterConfigured) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onConfigured", typedEvent);
-        isDirty_starterProject = starterProject.onConfigured(typedEvent);
+        bufferEvent_StarterConfigured(typedEvent);
       } else if (event instanceof StarterDefaultsObserved) {
         StarterDefaultsObserved typedEvent = (StarterDefaultsObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(onboardingProposal, "onboardingProposal", "onStarterDefaults", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onStarterDefaults(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onDefaultsObserved", typedEvent);
-        isDirty_starterProject = starterProject.onDefaultsObserved(typedEvent);
+        bufferEvent_StarterDefaultsObserved(typedEvent);
       } else if (event instanceof StarterDesignOpened) {
         StarterDesignOpened typedEvent = (StarterDesignOpened) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onDesignOpened", typedEvent);
-        isDirty_starterProject = starterProject.onDesignOpened(typedEvent);
+        bufferEvent_StarterDesignOpened(typedEvent);
       } else if (event instanceof StarterDestinationChosen) {
         StarterDestinationChosen typedEvent = (StarterDestinationChosen) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onDestinationChosen", typedEvent);
-        isDirty_starterProject = starterProject.onDestinationChosen(typedEvent);
+        bufferEvent_StarterDestinationChosen(typedEvent);
       } else if (event instanceof StarterDirectoryObserved) {
         StarterDirectoryObserved typedEvent = (StarterDirectoryObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onDirectoryObserved", typedEvent);
-        isDirty_starterProject = starterProject.onDirectoryObserved(typedEvent);
+        bufferEvent_StarterDirectoryObserved(typedEvent);
       } else if (event instanceof StarterDiscoveryObserved) {
         StarterDiscoveryObserved typedEvent = (StarterDiscoveryObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onDiscoveryObserved", typedEvent);
-        isDirty_starterProject = starterProject.onDiscoveryObserved(typedEvent);
+        bufferEvent_StarterDiscoveryObserved(typedEvent);
       } else if (event instanceof StarterEffectStarted) {
         StarterEffectStarted typedEvent = (StarterEffectStarted) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onEffectStarted", typedEvent);
-        isDirty_starterProject = starterProject.onEffectStarted(typedEvent);
+        bufferEvent_StarterEffectStarted(typedEvent);
       } else if (event instanceof StarterInstallFailed) {
         StarterInstallFailed typedEvent = (StarterInstallFailed) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            onboardingProposal, "onboardingProposal", "onStarterInstallFailed", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onStarterInstallFailed(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onInstallFailed", typedEvent);
-        isDirty_starterProject = starterProject.onInstallFailed(typedEvent);
+        bufferEvent_StarterInstallFailed(typedEvent);
       } else if (event instanceof StarterInstalled) {
         StarterInstalled typedEvent = (StarterInstalled) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onInstalled", typedEvent);
-        isDirty_starterProject = starterProject.onInstalled(typedEvent);
+        bufferEvent_StarterInstalled(typedEvent);
       } else if (event instanceof StarterMenuRequested) {
         StarterMenuRequested typedEvent = (StarterMenuRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onMenuRequested", typedEvent);
-        isDirty_starterProject = starterProject.onMenuRequested(typedEvent);
+        bufferEvent_StarterMenuRequested(typedEvent);
       } else if (event instanceof StarterProjectOpened) {
         StarterProjectOpened typedEvent = (StarterProjectOpened) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            onboardingProposal, "onboardingProposal", "onStarterProjectOpened", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onStarterProjectOpened(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onProjectOpened", typedEvent);
-        isDirty_starterProject = starterProject.onProjectOpened(typedEvent);
+        bufferEvent_StarterProjectOpened(typedEvent);
       } else if (event instanceof StarterReviewAnswered) {
         StarterReviewAnswered typedEvent = (StarterReviewAnswered) event;
-        auditEvent(typedEvent);
-        auditInvocation(
-            onboardingProposal, "onboardingProposal", "onStarterReviewAnswered", typedEvent);
-        isDirty_onboardingProposal = onboardingProposal.onStarterReviewAnswered(typedEvent);
-        auditInvocation(starterProject, "starterProject", "onReviewAnswered", typedEvent);
-        isDirty_starterProject = starterProject.onReviewAnswered(typedEvent);
+        bufferEvent_StarterReviewAnswered(typedEvent);
       } else if (event instanceof StatusShown) {
         StatusShown typedEvent = (StatusShown) event;
-        auditEvent(typedEvent);
-        auditInvocation(operationGate, "operationGate", "onStatusShown", typedEvent);
-        isDirty_operationGate = operationGate.onStatusShown(typedEvent);
-        auditInvocation(effectOutcomes, "effectOutcomes", "onStatusShown", typedEvent);
-        effectOutcomes.onStatusShown(typedEvent);
+        bufferEvent_StatusShown(typedEvent);
       } else if (event instanceof TimeOrderObserved) {
         TimeOrderObserved typedEvent = (TimeOrderObserved) event;
-        auditEvent(typedEvent);
-        auditInvocation(logEvidence, "logEvidence", "onTimeOrderObserved", typedEvent);
-        isDirty_logEvidence = logEvidence.onTimeOrderObserved(typedEvent);
+        bufferEvent_TimeOrderObserved(typedEvent);
       } else if (event instanceof ViewFilterChanged) {
         ViewFilterChanged typedEvent = (ViewFilterChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(pairingQualifier, "pairingQualifier", "onViewFilterChanged", typedEvent);
-        pairingQualifier.onViewFilterChanged(typedEvent);
-        auditInvocation(recordsView, "recordsView", "onViewFilterChanged", typedEvent);
-        isDirty_recordsView = recordsView.onViewFilterChanged(typedEvent);
-        auditInvocation(assistantLoop, "assistantLoop", "onViewFilterChanged", typedEvent);
-        isDirty_assistantLoop = assistantLoop.onViewFilterChanged(typedEvent);
+        bufferEvent_ViewFilterChanged(typedEvent);
       } else if (event instanceof WalkAcknowledged) {
         WalkAcknowledged typedEvent = (WalkAcknowledged) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkAcknowledged", typedEvent);
-        walkPlayback.onWalkAcknowledged(typedEvent);
+        bufferEvent_WalkAcknowledged(typedEvent);
       } else if (event instanceof WalkDefinitionChanged) {
         WalkDefinitionChanged typedEvent = (WalkDefinitionChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkDefinitionChanged", typedEvent);
-        walkPlayback.onWalkDefinitionChanged(typedEvent);
+        bufferEvent_WalkDefinitionChanged(typedEvent);
       } else if (event instanceof WalkEndRequested) {
         WalkEndRequested typedEvent = (WalkEndRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkEndRequested", typedEvent);
-        walkPlayback.onWalkEndRequested(typedEvent);
+        bufferEvent_WalkEndRequested(typedEvent);
       } else if (event instanceof WalkNavigated) {
         WalkNavigated typedEvent = (WalkNavigated) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkNavigated", typedEvent);
-        walkPlayback.onWalkNavigated(typedEvent);
+        bufferEvent_WalkNavigated(typedEvent);
       } else if (event instanceof WalkPlayRequested) {
         WalkPlayRequested typedEvent = (WalkPlayRequested) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkPlayRequested", typedEvent);
-        walkPlayback.onWalkPlayRequested(typedEvent);
-        auditInvocation(
-            projectReopenOffer, "projectReopenOffer", "onWalkPlayRequested", typedEvent);
-        projectReopenOffer.onWalkPlayRequested(typedEvent);
+        bufferEvent_WalkPlayRequested(typedEvent);
       } else if (event instanceof WalkStepPrepared) {
         WalkStepPrepared typedEvent = (WalkStepPrepared) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkStepPrepared", typedEvent);
-        walkPlayback.onWalkStepPrepared(typedEvent);
+        bufferEvent_WalkStepPrepared(typedEvent);
       } else if (event instanceof WalkTargetsLit) {
         WalkTargetsLit typedEvent = (WalkTargetsLit) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkTargetsLit", typedEvent);
-        walkPlayback.onWalkTargetsLit(typedEvent);
+        bufferEvent_WalkTargetsLit(typedEvent);
       } else if (event instanceof WalkViewApplied) {
         WalkViewApplied typedEvent = (WalkViewApplied) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkViewApplied", typedEvent);
-        walkPlayback.onWalkViewApplied(typedEvent);
+        bufferEvent_WalkViewApplied(typedEvent);
       } else if (event instanceof WalkViewChanged) {
         WalkViewChanged typedEvent = (WalkViewChanged) event;
-        auditEvent(typedEvent);
-        auditInvocation(walkPlayback, "walkPlayback", "onWalkViewChanged", typedEvent);
-        walkPlayback.onWalkViewChanged(typedEvent);
+        bufferEvent_WalkViewChanged(typedEvent);
       } else if (event instanceof Activated) {
         Activated typedEvent = (Activated) event;
-        auditEvent(typedEvent);
-        auditInvocation(sessionRecovery, "sessionRecovery", "activate", typedEvent);
-        sessionRecovery.activate(typedEvent);
+        bufferEvent_Activated(typedEvent);
       } else if (event instanceof Checked) {
         Checked typedEvent = (Checked) event;
-        auditEvent(typedEvent);
-        auditInvocation(sessionRecovery, "sessionRecovery", "checked", typedEvent);
-        sessionRecovery.checked(typedEvent);
+        bufferEvent_Checked(typedEvent);
       } else if (event instanceof Finished) {
         Finished typedEvent = (Finished) event;
-        auditEvent(typedEvent);
-        auditInvocation(sessionRecovery, "sessionRecovery", "finished", typedEvent);
-        sessionRecovery.finished(typedEvent);
+        bufferEvent_Finished(typedEvent);
       } else if (event instanceof OfferLoaded) {
         OfferLoaded typedEvent = (OfferLoaded) event;
-        auditEvent(typedEvent);
-        auditInvocation(sessionRecovery, "sessionRecovery", "offer", typedEvent);
-        sessionRecovery.offer(typedEvent);
+        bufferEvent_OfferLoaded(typedEvent);
       } else if (event instanceof Requested) {
         Requested typedEvent = (Requested) event;
-        auditEvent(typedEvent);
-        auditInvocation(sessionRecovery, "sessionRecovery", "request", typedEvent);
-        sessionRecovery.request(typedEvent);
+        bufferEvent_Requested(typedEvent);
       }
     } catch (Throwable t) {
       buffering = false;
       failedCycle(t);
       throw t;
+    } finally {
+      processing = false;
     }
   }
 
   public void triggerCalculation() {
+    if (processing) {
+      throw new IllegalStateException(
+          closing
+              ? "triggerCalculation" + " called from an @AfterFailedEvent method"
+              : "triggerCalculation" + " called inside an event cycle of this processor");
+    }
+    if (!buffering) {
+      changedAcc = false;
+    }
     buffering = false;
+    processing = true;
     try {
       String typedEvent = "No event information - buffered dispatch";
       if (guardCheck_auditInstallation()) {
         auditInvocation(
-            auditInstallation, "auditInstallation", "recomputeOnStateChange", typedEvent);
+            auditInstallation,
+            "auditInstallation",
+            "recomputeOnStateChange",
+            "OnTrigger",
+            typedEvent);
         isDirty_auditInstallation = auditInstallation.recomputeOnStateChange();
+        changedAcc |= isDirty_auditInstallation;
       }
       commonDispatchTail_1(typedEvent);
       afterEvent();
+      callbackDispatcher.dispatchQueuedCallbacks();
     } catch (Throwable t) {
       failedCycle(t);
       throw t;
+    } finally {
+      processing = false;
     }
   }
   //EVENT BUFFERING - END
 
+  //SIZE-BOUNDED DISPATCH PARTS - START
+  private void bufferEvent_EventLogControlEvent(EventLogControlEvent typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        eventLogger, "eventLogger", "calculationLogConfig", "OnEventHandler", typedEvent);
+    eventLogger.calculationLogConfig(typedEvent);
+  }
+
+  private void bufferEvent_ClockStrategyEvent(ClockStrategyEvent typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(clock, "clock", "setClockStrategy", "OnEventHandler", typedEvent);
+    clock.setClockStrategy(typedEvent);
+  }
+
+  private void bufferEvent_Cleared(Cleared typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "cleared", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.cleared(typedEvent);
+  }
+
+  private void bufferEvent_DiscoveryCompleted(DiscoveryCompleted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "discovered", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.discovered(typedEvent);
+  }
+
+  private void bufferEvent_DiscoveryRequested(DiscoveryRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "discover", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.discover(typedEvent);
+  }
+
+  private void bufferEvent_FollowReadCompleted(FollowReadCompleted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "followed", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.followed(typedEvent);
+  }
+
+  private void bufferEvent_ReadCompleted(ReadCompleted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "read", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.read(typedEvent);
+  }
+
+  private void bufferEvent_ReadRequested(ReadRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "requested", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.requested(typedEvent);
+  }
+
+  private void bufferEvent_ResultReadCompleted(ResultReadCompleted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(designSession, "designSession", "result", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.result(typedEvent);
+  }
+
+  private void bufferEvent_ActionListenerConfigured(ActionListenerConfigured typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(actionListener, "actionListener", "onConfigured", "OnEventHandler", typedEvent);
+    isDirty_actionListener |= actionListener.onConfigured(typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onListenerConfigured", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onListenerConfigured(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiClientsObserved(AiClientsObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClientsObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onClientsObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupAlsoTurnOffChosen(AiSetupAlsoTurnOffChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onAlsoTurnOff", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onAlsoTurnOff(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupBack(AiSetupBack typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onBack", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onBack(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupBuildModeAnswered(AiSetupBuildModeAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onBuildModeAnswered", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onBuildModeAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupCancelled(AiSetupCancelled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onCancelled", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onCancelled(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onSetupCancelled", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onSetupCancelled(typedEvent);
+  }
+
+  private void bufferEvent_AiSetupCheckAgain(AiSetupCheckAgain typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onCheckAgain", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onCheckAgain(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupChoiceMade(AiSetupChoiceMade typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onChoiceMade", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onChoiceMade(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupClientChosen(AiSetupClientChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClientChosen", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onClientChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupContinue(AiSetupContinue typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onContinue", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onContinue(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupCopyRequested(AiSetupCopyRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onCopyRequested", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onCopyRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupFirstRunDismissed(AiSetupFirstRunDismissed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onFirstRunDismissed", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onFirstRunDismissed(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupMoreOptions(AiSetupMoreOptions typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onMoreOptions", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onMoreOptions(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupPostureChosen(AiSetupPostureChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onPostureChosen", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onPostureChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupRegisterRequested(AiSetupRegisterRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegisterRequested", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onRegisterRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupRequested(AiSetupRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onSetupRequested", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onSetupRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupStartupObserved(AiSetupStartupObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onStartupObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onStartupObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupSuggestedTaken(AiSetupSuggestedTaken typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onSuggestedTaken", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onSuggestedTaken(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AiSetupTimerFired(AiSetupTimerFired typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onTimerFired", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onTimerFired(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AssistantActionFinished(AssistantActionFinished typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onActionFinished", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onActionFinished(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantCancelRequested(AssistantCancelRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCancelRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onCancelRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantCompletionFailed(AssistantCompletionFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCompletionFailed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onCompletionFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantCompletionReceived(AssistantCompletionReceived typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCompletionReceived", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onCompletionReceived(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantContextFailed(AssistantContextFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onContextFailed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onContextFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantContextPrepared(AssistantContextPrepared typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onContextPrepared", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onContextPrepared(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantDraftComposed(AssistantDraftComposed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onDraftComposed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onDraftComposed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantDraftPending(AssistantDraftPending typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onDraftPending", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onDraftPending(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AssistantEffectStarted(AssistantEffectStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onEffectStarted", "OnEventHandler", typedEvent);
+    assistantLoop.onEffectStarted(typedEvent);
+  }
+
+  private void bufferEvent_AssistantFileExchangeObserved(AssistantFileExchangeObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onFileExchange",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onFileExchange(typedEvent);
+  }
+
+  private void bufferEvent_AssistantFullProfileAnswered(AssistantFullProfileAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onFullProfileAnswered", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onFullProfileAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AssistantHandoffRequested(AssistantHandoffRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onHandoffRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onHandoffRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onAssistantHandoffRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onAssistantHandoffRequested(typedEvent);
+  }
+
+  private void bufferEvent_AssistantHostRequested(AssistantHostRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onHostRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onHostRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantHostShown(AssistantHostShown typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onHostShown", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onHostShown(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantModeChosen(AssistantModeChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onModeChosen", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onModeChosen(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(assistantMode, "assistantMode", "onModeChosen", "OnEventHandler", typedEvent);
+    isDirty_assistantMode |= assistantMode.onModeChosen(typedEvent);
+    changedAcc |= isDirty_assistantMode;
+    auditInvocation(assistantLoop, "assistantLoop", "onModeChosen", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onModeChosen(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onModeChosen", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onModeChosen(typedEvent);
+  }
+
+  private void bufferEvent_AssistantNewChatRequested(AssistantNewChatRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onNewChatRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onNewChatRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantOpenApplied(AssistantOpenApplied typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onAssistantOpenApplied", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onAssistantOpenApplied(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantOpenApplyFailed(AssistantOpenApplyFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onAssistantOpenApplyFailed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onAssistantOpenApplyFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_AssistantProfileApplied(AssistantProfileApplied typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(aiSetup, "aiSetup", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onProfileApplied(typedEvent);
+  }
+
+  private void bufferEvent_AssistantProfileChosen(AssistantProfileChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onProfileChosen", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onProfileChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_AssistantProfileObserved(AssistantProfileObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onProfileObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onProfileObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onProfileObserved", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onProfileObserved(typedEvent);
+  }
+
+  private void bufferEvent_AssistantProfilesShown(AssistantProfilesShown typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onProfilesShown", "OnEventHandler", typedEvent);
+    aiSetup.onProfilesShown(typedEvent);
+  }
+
+  private void bufferEvent_AssistantSendRequested(AssistantSendRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onSendRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onSendRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(aiSetup, "aiSetup", "onAssistantSend", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onAssistantSend(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onAssistantSendRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onAssistantSendRequested(typedEvent);
+  }
+
+  private void bufferEvent_AssistantTabShown(AssistantTabShown typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onAssistantTabShown", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onAssistantTabShown(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_BridgeObserved(BridgeObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onBridgeObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onBridgeObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_BundleCaptureRequested(BundleCaptureRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        evidenceCapture,
+        "evidenceCapture",
+        "onBundleCaptureRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= evidenceCapture.onBundleCaptureRequested(typedEvent);
+  }
+
+  private void bufferEvent_BundleDeleted(BundleDeleted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onBundleDeleted", "OnEventHandler", typedEvent);
+    evidenceCapture.onBundleDeleted(typedEvent);
+  }
+
+  private void bufferEvent_BundleFlagsRestored(BundleFlagsRestored typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        bundleFlags, "bundleFlags", "onBundleFlagsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onBundleFlagsRestored(typedEvent);
+  }
+
+  private void bufferEvent_BundleRootsRestored(BundleRootsRestored typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        bundleAnchor, "bundleAnchor", "onBundleRootsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= bundleAnchor.onBundleRootsRestored(typedEvent);
+  }
+
+  private void bufferEvent_BundleWriteFailed(BundleWriteFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onBundleWriteFailed", "OnEventHandler", typedEvent);
+    changedAcc |= evidenceCapture.onBundleWriteFailed(typedEvent);
+  }
+
+  private void bufferEvent_BundleWritten(BundleWritten typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onBundleWritten", "OnEventHandler", typedEvent);
+    changedAcc |= evidenceCapture.onBundleWritten(typedEvent);
+  }
+
+  private void bufferEvent_CanvasLeftAssistant(CanvasLeftAssistant typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCanvasLeftAssistant", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onCanvasLeftAssistant(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_CaptureStarted(CaptureStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onCaptureStarted", "OnEventHandler", typedEvent);
+    evidenceCapture.onCaptureStarted(typedEvent);
+  }
+
+  private void bufferEvent_ClaudeAuthObserved(ClaudeAuthObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClaudeAuthObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onClaudeAuthObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_ClaudeObserved(ClaudeObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClaudeObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onClaudeObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_CloseRequested(CloseRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onCloseRequested", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onCloseRequested(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onCloseRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onCloseRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_DraftPlaced(DraftPlaced typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onDraftPlaced", "OnEventHandler", typedEvent);
+    localAgentSession.onDraftPlaced(typedEvent);
+  }
+
+  private void bufferEvent_EffectFailed(EffectFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onEffectFailed", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onEffectFailed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onEffectFailed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onEffectFailed(typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onEffectFailed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onEffectFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onEffectFailed", "OnEventHandler", typedEvent);
+    isDirty_sessionBoundary |= sessionBoundary.onEffectFailed(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
+  }
+
+  private void bufferEvent_ExampleDeadlinePassed(ExampleDeadlinePassed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(exampleDownload, "exampleDownload", "onDeadline", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onDeadline(typedEvent);
+  }
+
+  private void bufferEvent_ExampleDownloadConfirmed(ExampleDownloadConfirmed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        exampleDownload, "exampleDownload", "onConfirmed", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onConfirmed(typedEvent);
+  }
+
+  private void bufferEvent_ExampleDownloadRequested(ExampleDownloadRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        exampleDownload, "exampleDownload", "onRequested", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onRequested(typedEvent);
+  }
+
+  private void bufferEvent_ExampleEffectStarted(ExampleEffectStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        exampleDownload, "exampleDownload", "onEffectStarted", "OnEventHandler", typedEvent);
+    exampleDownload.onEffectStarted(typedEvent);
+  }
+
+  private void bufferEvent_ExampleFetched(ExampleFetched typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(exampleDownload, "exampleDownload", "onFetched", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onFetched(typedEvent);
+  }
+
+  private void bufferEvent_ExampleUnpacked(ExampleUnpacked typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(exampleDownload, "exampleDownload", "onUnpacked", "OnEventHandler", typedEvent);
+    changedAcc |= exampleDownload.onUnpacked(typedEvent);
+  }
+
+  private void bufferEvent_ExternalAccessAnswered(ExternalAccessAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        actionListener, "actionListener", "onExternalAccessAnswered", "OnEventHandler", typedEvent);
+    isDirty_actionListener |= actionListener.onExternalAccessAnswered(typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onExternalAccessAnswered", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onExternalAccessAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_ExternalAccessChosen(ExternalAccessChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        actionListener, "actionListener", "onExternalChosen", "OnEventHandler", typedEvent);
+    isDirty_actionListener |= actionListener.onExternalChosen(typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onExternalChosen", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onExternalChosen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_ExternalAccessRequested(ExternalAccessRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        actionListener,
+        "actionListener",
+        "onExternalAccessRequested",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_actionListener |= actionListener.onExternalAccessRequested(typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onExternalAccessRequested", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onExternalAccessRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_ExternalClientSeen(ExternalClientSeen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onClientSeen", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onClientSeen(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_FollowSet(FollowSet typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        evidenceCapture, "evidenceCapture", "onFollowSet", "OnEventHandler", typedEvent);
+    evidenceCapture.onFollowSet(typedEvent);
+  }
+
+  private void bufferEvent_FollowToggled(FollowToggled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(openLog, "openLog", "onFollowToggled", "OnEventHandler", typedEvent);
+    isDirty_openLog |= openLog.onFollowToggled(typedEvent);
+    changedAcc |= isDirty_openLog;
+  }
+
+  private void bufferEvent_GraphCleared(GraphCleared typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onGraphCleared", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onGraphCleared(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(openGraph, "openGraph", "onGraphCleared", "OnEventHandler", typedEvent);
+    isDirty_openGraph |= openGraph.onGraphCleared(typedEvent);
+    changedAcc |= isDirty_openGraph;
+    auditInvocation(assistantLoop, "assistantLoop", "onGraphCleared", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onGraphCleared(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_GraphClosed(GraphClosed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onGraphClosed", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onGraphClosed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onGraphClosed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onGraphClosed(typedEvent);
+    auditInvocation(openGraph, "openGraph", "onGraphClosed", "OnEventHandler", typedEvent);
+    isDirty_openGraph |= openGraph.onGraphClosed(typedEvent);
+    changedAcc |= isDirty_openGraph;
+    auditInvocation(assistantLoop, "assistantLoop", "onGraphClosed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onGraphClosed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_GraphOpened(GraphOpened typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onGraphOpened", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onGraphOpened(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(openGraph, "openGraph", "onGraphOpened", "OnEventHandler", typedEvent);
+    isDirty_openGraph |= openGraph.onGraphOpened(typedEvent);
+    changedAcc |= isDirty_openGraph;
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onGraphOpened", "OnEventHandler", typedEvent);
+    onboardingProposal.onGraphOpened(typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onGraphOpened", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onGraphOpened(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        projectReopenOffer, "projectReopenOffer", "onGraphOpened", "OnEventHandler", typedEvent);
+    changedAcc |= projectReopenOffer.onGraphOpened(typedEvent);
+  }
+
+  private void bufferEvent_HostedCallAbandoned(HostedCallAbandoned typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onHostedCallAbandoned",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onHostedCallAbandoned(typedEvent);
+  }
+
+  private void bufferEvent_HostedCallPresented(HostedCallPresented typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onHostedCall", "OnEventHandler", typedEvent);
+    localAgentPermission.onHostedCall(typedEvent);
+  }
+
+  private void bufferEvent_HostedCallRefusedByServer(HostedCallRefusedByServer typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onHostedRefusedByServer",
+        "OnEventHandler",
+        typedEvent);
+    localAgentSession.onHostedRefusedByServer(typedEvent);
+  }
+
+  private void bufferEvent_HostedProjectOutputOpened(HostedProjectOutputOpened typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onHostedOpened", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onHostedOpened(typedEvent);
+  }
+
+  private void bufferEvent_HostedReportApplyRequested(HostedReportApplyRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onHostedReportApply",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onHostedReportApply(typedEvent);
+  }
+
+  private void bufferEvent_HostedReportWritten(HostedReportWritten typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onHostedReportWritten",
+        "OnEventHandler",
+        typedEvent);
+    localAgentPermission.onHostedReportWritten(typedEvent);
+  }
+
+  private void bufferEvent_LocalAgentActivityAcknowledged(
+      LocalAgentActivityAcknowledged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onActivityAcknowledged",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onActivityAcknowledged(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentActivityTick(LocalAgentActivityTick typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onActivityTick", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onActivityTick(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentAskAgainRequested(LocalAgentAskAgainRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onAskAgain", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onAskAgain(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentBridgeServed(LocalAgentBridgeServed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        actionListener, "actionListener", "onBridgeServed", "OnEventHandler", typedEvent);
+    isDirty_actionListener |= actionListener.onBridgeServed(typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onBridgeServed", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onBridgeServed(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentCallAdmissionRequested(
+      LocalAgentCallAdmissionRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onCallAdmission", "OnEventHandler", typedEvent);
+    localAgentSession.onCallAdmission(typedEvent);
+  }
+
+  private void bufferEvent_LocalAgentConsentChanged(LocalAgentConsentChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onConsentChanged",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onConsentChanged(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onConsentChanged", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onConsentChanged(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentCostObserved(LocalAgentCostObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onCostObserved", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onCostObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentDiagnostics(LocalAgentDiagnostics typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onDiagnostics", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onDiagnostics(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentDraftComposed(LocalAgentDraftComposed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onDraftComposed", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onDraftComposed(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentEffectStarted(LocalAgentEffectStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onEffectStarted", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onEffectStarted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentExited(LocalAgentExited typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onExited", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onExited(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onExited", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onExited(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(projectOutputs, "projectOutputs", "onExited", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onExited(typedEvent);
+  }
+
+  private void bufferEvent_LocalAgentFolderAnswered(LocalAgentFolderAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onFolderAnswered", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onFolderAnswered(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentGrantExpired(LocalAgentGrantExpired typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onGrantExpired",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onGrantExpired(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+  }
+
+  private void bufferEvent_LocalAgentHookObserved(LocalAgentHookObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onHookObserved", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onHookObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentInitObserved(LocalAgentInitObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onInitObserved", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onInitObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentInitialized(LocalAgentInitialized typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onInitialized", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onInitialized(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentInterruptAcked(LocalAgentInterruptAcked typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onInterruptAcked", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onInterruptAcked(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentModeObserved(LocalAgentModeObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onModeObserved", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onModeObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentNewChatRequested(LocalAgentNewChatRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onNewChat", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onNewChat(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onNewChatRequested", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onNewChatRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentNoted(LocalAgentNoted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onNoted", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onNoted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentPermissionAnswered(LocalAgentPermissionAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onAnswered", "OnEventHandler", typedEvent);
+    localAgentPermission.onAnswered(typedEvent);
+  }
+
+  private void bufferEvent_LocalAgentPermissionCancelled(LocalAgentPermissionCancelled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onCancelled", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onCancelled(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+  }
+
+  private void bufferEvent_LocalAgentPermissionChosen(LocalAgentPermissionChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onChosen", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onChosen(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+  }
+
+  private void bufferEvent_LocalAgentPermissionDeadline(LocalAgentPermissionDeadline typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onDeadline", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onDeadline(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+  }
+
+  private void bufferEvent_LocalAgentPermissionRequested(LocalAgentPermissionRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onRequested", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onRequested(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+  }
+
+  private void bufferEvent_LocalAgentProgressObserved(LocalAgentProgressObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onProgress", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onProgress(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentRestartAnswered(LocalAgentRestartAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onRestartAnswered", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onRestartAnswered(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentRestartOfferRequested(
+      LocalAgentRestartOfferRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onRestartOfferRequested",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onRestartOfferRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentSendRequested(LocalAgentSendRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onSendRequested", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onSendRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(aiSetup, "aiSetup", "onLocalAgentSend", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onLocalAgentSend(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_LocalAgentSetupDirectoryChosen(
+      LocalAgentSetupDirectoryChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onSetupDirectoryChosen",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onSetupDirectoryChosen(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentSpawned(LocalAgentSpawned typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onSpawned", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onSpawned(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(starterProject, "starterProject", "onSpawned", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onSpawned(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_LocalAgentStartDeadline(LocalAgentStartDeadline typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStartDeadline", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onStartDeadline(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentStartRequested(LocalAgentStartRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStartRequested", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onStartRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(aiSetup, "aiSetup", "onStartRequested", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onStartRequested(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_LocalAgentStatusObserved(LocalAgentStatusObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStatusObserved", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onStatusObserved(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentStopDeadline(LocalAgentStopDeadline typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStopDeadline", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onStopDeadline(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentStopRequested(LocalAgentStopRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission,
+        "localAgentPermission",
+        "onStopRequested",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onStopRequested(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onStopRequested", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onStopRequested(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentSwitchChosen(LocalAgentSwitchChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onSwitchChosen", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onSwitchChosen(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onSwitchChosen", "OnEventHandler", typedEvent);
+    isDirty_sessionBoundary |= sessionBoundary.onSwitchChosen(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
+  }
+
+  private void bufferEvent_LocalAgentTextUpdated(LocalAgentTextUpdated typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onTextUpdated", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onTextUpdated(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentToolFinished(LocalAgentToolFinished typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onToolFinished", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onToolFinished(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentToolStarted(LocalAgentToolStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onToolStarted", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onToolStarted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+  }
+
+  private void bufferEvent_LocalAgentTurnEnded(LocalAgentTurnEnded typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentPermission, "localAgentPermission", "onTurnEnded", "OnEventHandler", typedEvent);
+    isDirty_localAgentPermission |= localAgentPermission.onTurnEnded(typedEvent);
+    changedAcc |= isDirty_localAgentPermission;
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onTurnEnded", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onTurnEnded(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(projectOutputs, "projectOutputs", "onTurnEnded", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onTurnEnded(typedEvent);
+  }
+
+  private void bufferEvent_LocalAgentTurnStarted(LocalAgentTurnStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession, "localAgentSession", "onTurnStarted", "OnEventHandler", typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onTurnStarted(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onTurnStarted", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onTurnStarted(typedEvent);
+  }
+
+  private void bufferEvent_LogAppended(LogAppended typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogAppended", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onLogAppended(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(openLog, "openLog", "onLogAppended", "OnEventHandler", typedEvent);
+    isDirty_openLog |= openLog.onLogAppended(typedEvent);
+    changedAcc |= isDirty_openLog;
+    auditInvocation(logEvidence, "logEvidence", "onLogAppended", "OnEventHandler", typedEvent);
+    isDirty_logEvidence |= logEvidence.onLogAppended(typedEvent);
+    changedAcc |= isDirty_logEvidence;
+    auditInvocation(recordsView, "recordsView", "onLogAppended", "OnEventHandler", typedEvent);
+    isDirty_recordsView |= recordsView.onLogAppended(typedEvent);
+    changedAcc |= isDirty_recordsView;
+  }
+
+  private void bufferEvent_LogCleared(LogCleared typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogCleared", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onLogCleared(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(openLog, "openLog", "onLogCleared", "OnEventHandler", typedEvent);
+    isDirty_openLog |= openLog.onLogCleared(typedEvent);
+    changedAcc |= isDirty_openLog;
+    auditInvocation(assistantLoop, "assistantLoop", "onLogCleared", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onLogCleared(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_LogClosed(LogClosed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogClosed", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onLogClosed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(effectOutcomes, "effectOutcomes", "onLogClosed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onLogClosed(typedEvent);
+    auditInvocation(openLog, "openLog", "onLogClosed", "OnEventHandler", typedEvent);
+    isDirty_openLog |= openLog.onLogClosed(typedEvent);
+    changedAcc |= isDirty_openLog;
+    auditInvocation(assistantLoop, "assistantLoop", "onLogClosed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onLogClosed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_LogContentObserved(LogContentObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        logEvidence, "logEvidence", "onLogContentObserved", "OnEventHandler", typedEvent);
+    isDirty_logEvidence |= logEvidence.onLogContentObserved(typedEvent);
+    changedAcc |= isDirty_logEvidence;
+  }
+
+  private void bufferEvent_LogIdentityObserved(LogIdentityObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(openLog, "openLog", "onLogIdentityObserved", "OnEventHandler", typedEvent);
+    isDirty_openLog |= openLog.onLogIdentityObserved(typedEvent);
+    changedAcc |= isDirty_openLog;
+  }
+
+  private void bufferEvent_LogOpenFailed(LogOpenFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onLogOpenFailed(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onLogOpenFailed(typedEvent);
+    auditInvocation(logOpening, "logOpening", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    changedAcc |= logOpening.onLogOpenFailed(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    onboardingProposal.onLogOpenFailed(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onLogOpenFailed", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onLogOpenFailed(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_LogOpened(LogOpened typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onLogOpened", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onLogOpened(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(effectOutcomes, "effectOutcomes", "onLogOpened", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onLogOpened(typedEvent);
+    auditInvocation(openLog, "openLog", "onLogOpened", "OnEventHandler", typedEvent);
+    isDirty_openLog |= openLog.onLogOpened(typedEvent);
+    changedAcc |= isDirty_openLog;
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onLogOpened", "OnEventHandler", typedEvent);
+    onboardingProposal.onLogOpened(typedEvent);
+    auditInvocation(logArrival, "logArrival", "onLogOpened", "OnEventHandler", typedEvent);
+    changedAcc |= logArrival.onLogOpened(typedEvent);
+    auditInvocation(assistantLoop, "assistantLoop", "onLogOpened", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onLogOpened(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onLogOpened", "OnEventHandler", typedEvent);
+    isDirty_startPageNoLogHint |= startPageNoLogHint.onLogOpened(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
+    auditInvocation(bundleFlags, "bundleFlags", "onLogOpened", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onLogOpened(typedEvent);
+  }
+
+  private void bufferEvent_McpReadinessObserved(McpReadinessObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onReadiness", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onReadiness(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_McpRegistrationChanged(McpRegistrationChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegistrationChanged", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onRegistrationChanged(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_McpRegistrationObserved(McpRegistrationObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegistrationObserved", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onRegistrationObserved(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_MembershipCompared(MembershipCompared typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        pairingQualifier, "pairingQualifier", "onMembershipCompared", "OnEventHandler", typedEvent);
+    changedAcc |= pairingQualifier.onMembershipCompared(typedEvent);
+  }
+
+  private void bufferEvent_OpenLogRequested(OpenLogRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onOpenLogRequested", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onOpenLogRequested(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(logOpening, "logOpening", "onOpenLogRequested", "OnEventHandler", typedEvent);
+    changedAcc |= logOpening.onOpenLogRequested(typedEvent);
+    auditInvocation(logArrival, "logArrival", "onOpenLogRequested", "OnEventHandler", typedEvent);
+    changedAcc |= logArrival.onOpenLogRequested(typedEvent);
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onOpenLogRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onOpenLogRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onOpenLogRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onOpenLogRequested(typedEvent);
+  }
+
+  private void bufferEvent_OpenProjectRequested(OpenProjectRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onOpenProjectRequested", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onOpenProjectRequested(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        openBundle, "openBundle", "onOpenProjectRequested", "OnEventHandler", typedEvent);
+    isDirty_openBundle |= openBundle.onOpenProjectRequested(typedEvent);
+    changedAcc |= isDirty_openBundle;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onOpenProjectRequested", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onOpenProjectRequested(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onOpenProjectRequested", "OnEventHandler", typedEvent);
+    isDirty_sessionBoundary |= sessionBoundary.onOpenProjectRequested(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onOpenProjectRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onOpenProjectRequested(typedEvent);
+  }
+
+  private void bufferEvent_OpenRequestReceived(OpenRequestReceived typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        ignoredParameters,
+        "ignoredParameters",
+        "onOpenRequestReceived",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= ignoredParameters.onOpenRequestReceived(typedEvent);
+  }
+
+  private void bufferEvent_Pending(Pending typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onPending", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onPending(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(effectOutcomes, "effectOutcomes", "onPending", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onPending(typedEvent);
+  }
+
+  private void bufferEvent_ProducerFindingsObserved(ProducerFindingsObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        logEvidence, "logEvidence", "onProducerFindingsObserved", "OnEventHandler", typedEvent);
+    isDirty_logEvidence |= logEvidence.onProducerFindingsObserved(typedEvent);
+    changedAcc |= isDirty_logEvidence;
+  }
+
+  private void bufferEvent_ProfileApplied(ProfileApplied typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        activeProject, "activeProject", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_activeProject |= activeProject.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_activeProject;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onProfileApplied(typedEvent);
+    auditInvocation(openBundle, "openBundle", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_openBundle |= openBundle.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_openBundle;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        settingsReplacement,
+        "settingsReplacement",
+        "onProfileApplied",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_settingsReplacement |= settingsReplacement.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(
+        starterProject, "starterProject", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_starterProject;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onProfileApplied", "OnEventHandler", typedEvent);
+    isDirty_sessionBoundary |= sessionBoundary.onProfileApplied(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onProfileApplied(typedEvent);
+    auditInvocation(bundleAnchor, "bundleAnchor", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= bundleAnchor.onProfileApplied(typedEvent);
+    auditInvocation(bundleFlags, "bundleFlags", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onProfileApplied(typedEvent);
+    auditInvocation(designSession, "designSession", "project", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.project(typedEvent);
+    auditInvocation(
+        profileOnDisk, "profileOnDisk", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onProfileApplied(typedEvent);
+    auditInvocation(
+        projectReopenOffer, "projectReopenOffer", "onProfileApplied", "OnEventHandler", typedEvent);
+    changedAcc |= projectReopenOffer.onProfileApplied(typedEvent);
+  }
+
+  private void bufferEvent_ProfileLoaded(ProfileLoaded typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onProfileLoaded", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onProfileLoaded(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onProfileLoaded", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onProfileLoaded(typedEvent);
+    auditInvocation(openBundle, "openBundle", "onProfileLoaded", "OnEventHandler", typedEvent);
+    isDirty_openBundle |= openBundle.onProfileLoaded(typedEvent);
+    changedAcc |= isDirty_openBundle;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onProfileLoaded", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onProfileLoaded(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        sessionBoundary, "sessionBoundary", "onProfileLoaded", "OnEventHandler", typedEvent);
+    isDirty_sessionBoundary |= sessionBoundary.onProfileLoaded(typedEvent);
+    changedAcc |= isDirty_sessionBoundary;
+  }
+
+  private void bufferEvent_ProjectExchangeCreated(ProjectExchangeCreated typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        profileOnDisk, "profileOnDisk", "onExchangeCreated", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onExchangeCreated(typedEvent);
+  }
+
+  private void bufferEvent_ProjectOutputChanged(ProjectOutputChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onProjectOutputChanged", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onProjectOutputChanged(typedEvent);
+    changedAcc |= isDirty_starterProject;
+    auditInvocation(projectOutputs, "projectOutputs", "onChange", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onChange(typedEvent);
+  }
+
+  private void bufferEvent_ProjectOutputOfferAnswered(ProjectOutputOfferAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onAnswered", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onAnswered(typedEvent);
+  }
+
+  private void bufferEvent_ProjectOutputOpenObserved(ProjectOutputOpenObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onOpened", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onOpened(typedEvent);
+  }
+
+  private void bufferEvent_ProjectOutputsBasisObserved(ProjectOutputsBasisObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onBasis", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onBasis(typedEvent);
+  }
+
+  private void bufferEvent_ProjectOutputsScanned(ProjectOutputsScanned typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onScan", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onScan(typedEvent);
+  }
+
+  private void bufferEvent_ProjectProfileChoice(ProjectProfileChoice typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onChoice", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onChoice(typedEvent);
+  }
+
+  private void bufferEvent_ProjectProfileKept(ProjectProfileKept typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onKept", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onKept(typedEvent);
+  }
+
+  private void bufferEvent_ProjectProfileObserved(ProjectProfileObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onObserved", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onObserved(typedEvent);
+  }
+
+  private void bufferEvent_ProjectProfileReloaded(ProjectProfileReloaded typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        settingsReplacement, "settingsReplacement", "onReloaded", "OnEventHandler", typedEvent);
+    isDirty_settingsReplacement |= settingsReplacement.onReloaded(typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(profileOnDisk, "profileOnDisk", "onReloaded", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onReloaded(typedEvent);
+  }
+
+  private void bufferEvent_ProjectProfileSetAside(ProjectProfileSetAside typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(profileOnDisk, "profileOnDisk", "onSetAside", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onSetAside(typedEvent);
+  }
+
+  private void bufferEvent_ProjectReopenPresented(ProjectReopenPresented typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onProjectReopenPresented",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onProjectReopenPresented(typedEvent);
+  }
+
+  private void bufferEvent_ProjectReopenReady(ProjectReopenReady typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onProjectReopenReady",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onProjectReopenReady(typedEvent);
+  }
+
+  private void bufferEvent_ProjectReopenRequested(ProjectReopenRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(projectOutputs, "projectOutputs", "onStartup", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onStartup(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onProjectReopenRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onProjectReopenRequested(typedEvent);
+  }
+
+  private void bufferEvent_ProjectSettingsReplaced(ProjectSettingsReplaced typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        settingsReplacement, "settingsReplacement", "onReplaced", "OnEventHandler", typedEvent);
+    isDirty_settingsReplacement |= settingsReplacement.onReplaced(typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(
+        projectOutputs, "projectOutputs", "onSettingsReplaced", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onSettingsReplaced(typedEvent);
+    auditInvocation(
+        designSession, "designSession", "settingsReplaced", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.settingsReplaced(typedEvent);
+  }
+
+  private void bufferEvent_ProposalApplyRequested(ProposalApplyRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onApplyRequested", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onApplyRequested(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalChecked(ProposalChecked typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onChecked", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onChecked(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalDismissed(ProposalDismissed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onDismissed", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onDismissed(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalEffectStarted(ProposalEffectStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onEffectStarted", "OnEventHandler", typedEvent);
+    onboardingProposal.onEffectStarted(typedEvent);
+  }
+
+  private void bufferEvent_ProposalItemAnswered(ProposalItemAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onItemAnswered", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onItemAnswered(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalItemApplied(ProposalItemApplied typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        localAgentSession,
+        "localAgentSession",
+        "onProposalItemApplied",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_localAgentSession |= localAgentSession.onProposalItemApplied(typedEvent);
+    changedAcc |= isDirty_localAgentSession;
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onApplied", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onApplied(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalItemPreviewed(ProposalItemPreviewed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onPreviewed", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onPreviewed(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalPreviewDone(ProposalPreviewDone typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onPreviewDone", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onPreviewDone(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_ProposalReceived(ProposalReceived typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal, "onboardingProposal", "onReceived", "OnEventHandler", typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onReceived(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_RecordFlagsChanged(RecordFlagsChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onRecordFlagsChanged", "OnEventHandler", typedEvent);
+    isDirty_recordsView |= recordsView.onRecordFlagsChanged(typedEvent);
+    changedAcc |= isDirty_recordsView;
+  }
+
+  private void bufferEvent_RecordsViewInstalled(RecordsViewInstalled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onRecordsViewInstalled", "OnEventHandler", typedEvent);
+    isDirty_recordsView |= recordsView.onRecordsViewInstalled(typedEvent);
+    changedAcc |= isDirty_recordsView;
+  }
+
+  private void bufferEvent_RecordsViewMeasured(RecordsViewMeasured typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onRecordsViewMeasured", "OnEventHandler", typedEvent);
+    isDirty_recordsView |= recordsView.onRecordsViewMeasured(typedEvent);
+    changedAcc |= isDirty_recordsView;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onRecordsViewMeasured", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onRecordsViewMeasured(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_RegisterAnswered(RegisterAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onRegisterAnswered", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onRegisterAnswered(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_RestSwitchObserved(RestSwitchObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(actionListener, "actionListener", "onRestSwitch", "OnEventHandler", typedEvent);
+    isDirty_actionListener |= actionListener.onRestSwitch(typedEvent);
+    changedAcc |= isDirty_actionListener;
+    auditInvocation(aiSetup, "aiSetup", "onRestSwitch", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onRestSwitch(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+  }
+
+  private void bufferEvent_ReturnToMainOptions(ReturnToMainOptions typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onReturnToMainOptions", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onReturnToMainOptions(typedEvent);
+  }
+
+  private void bufferEvent_ScanScheduled(ScanScheduled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(logEvidence, "logEvidence", "onScanScheduled", "OnEventHandler", typedEvent);
+    isDirty_logEvidence |= logEvidence.onScanScheduled(typedEvent);
+    changedAcc |= isDirty_logEvidence;
+  }
+
+  private void bufferEvent_SettingsRestored(SettingsRestored typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        operationGate, "operationGate", "onSettingsRestored", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        activeProject, "activeProject", "onSettingsRestored", "OnEventHandler", typedEvent);
+    isDirty_activeProject |= activeProject.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_activeProject;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onSettingsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onSettingsRestored(typedEvent);
+    auditInvocation(openBundle, "openBundle", "onSettingsRestored", "OnEventHandler", typedEvent);
+    isDirty_openBundle |= openBundle.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_openBundle;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onSettingsRestored", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+    auditInvocation(
+        settingsReplacement,
+        "settingsReplacement",
+        "onSettingsRestored",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_settingsReplacement |= settingsReplacement.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_settingsReplacement;
+    auditInvocation(
+        starterProject, "starterProject", "onSettingsRestored", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onSettingsRestored(typedEvent);
+    changedAcc |= isDirty_starterProject;
+    auditInvocation(projectOutputs, "projectOutputs", "onClosed", "OnEventHandler", typedEvent);
+    changedAcc |= projectOutputs.onClosed(typedEvent);
+    auditInvocation(bundleFlags, "bundleFlags", "onSettingsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= bundleFlags.onSettingsRestored(typedEvent);
+    auditInvocation(designSession, "designSession", "restored", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.restored(typedEvent);
+    auditInvocation(
+        profileOnDisk, "profileOnDisk", "onSettingsRestored", "OnEventHandler", typedEvent);
+    changedAcc |= profileOnDisk.onSettingsRestored(typedEvent);
+  }
+
+  private void bufferEvent_SkillsVendored(SkillsVendored typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onSkillsVendored", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onSkillsVendored(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_SourceRootsObserved(SourceRootsObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        bundleAnchor, "bundleAnchor", "onSourceRootsObserved", "OnEventHandler", typedEvent);
+    changedAcc |= bundleAnchor.onSourceRootsObserved(typedEvent);
+    auditInvocation(designSession, "designSession", "roots", "OnEventHandler", typedEvent);
+    changedAcc |= designSession.roots(typedEvent);
+  }
+
+  private void bufferEvent_StartPageAvailability(StartPageAvailability typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(aiSetup, "aiSetup", "onAvailability", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onAvailability(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onAvailability", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onAvailability(typedEvent);
+  }
+
+  private void bufferEvent_StartPageEffectStarted(StartPageEffectStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onEffectStarted", "OnEventHandler", typedEvent);
+    startPagePrompt.onEffectStarted(typedEvent);
+  }
+
+  private void bufferEvent_StartPageFlowDone(StartPageFlowDone typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onFlowDone", "OnEventHandler", typedEvent);
+    isDirty_startPageNoLogHint |= startPageNoLogHint.onFlowDone(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
+    auditInvocation(startPagePrompt, "startPagePrompt", "onFlowDone", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onFlowDone(typedEvent);
+  }
+
+  private void bufferEvent_StartPageNoLogAnswered(StartPageNoLogAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onAnswered", "OnEventHandler", typedEvent);
+    isDirty_startPageNoLogHint |= startPageNoLogHint.onAnswered(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
+  }
+
+  private void bufferEvent_StartPagePromptSent(StartPagePromptSent typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        startPageNoLogHint, "startPageNoLogHint", "onSent", "OnEventHandler", typedEvent);
+    isDirty_startPageNoLogHint |= startPageNoLogHint.onSent(typedEvent);
+    changedAcc |= isDirty_startPageNoLogHint;
+    auditInvocation(aiSetup, "aiSetup", "onStartPageSent", "OnEventHandler", typedEvent);
+    isDirty_aiSetup |= aiSetup.onStartPageSent(typedEvent);
+    changedAcc |= isDirty_aiSetup;
+    auditInvocation(startPagePrompt, "startPagePrompt", "onSent", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onSent(typedEvent);
+  }
+
+  private void bufferEvent_StartPromptPackDropped(StartPromptPackDropped typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        startPagePrompt, "startPagePrompt", "onPackDropped", "OnEventHandler", typedEvent);
+    changedAcc |= startPagePrompt.onPackDropped(typedEvent);
+  }
+
+  private void bufferEvent_StarterCancelled(StarterCancelled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterCancelled",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onStarterCancelled(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+  }
+
+  private void bufferEvent_StarterCatalogueObserved(StarterCatalogueObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onCatalogueObserved", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onCatalogueObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterChosen(StarterChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(starterProject, "starterProject", "onChosen", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onChosen(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterConfigured(StarterConfigured typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(starterProject, "starterProject", "onConfigured", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onConfigured(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterDefaultsObserved(StarterDefaultsObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterDefaults",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onStarterDefaults(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onDefaultsObserved", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onDefaultsObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterDesignOpened(StarterDesignOpened typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDesignOpened", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onDesignOpened(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterDestinationChosen(StarterDestinationChosen typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDestinationChosen", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onDestinationChosen(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterDirectoryObserved(StarterDirectoryObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDirectoryObserved", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onDirectoryObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterDiscoveryObserved(StarterDiscoveryObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onDiscoveryObserved", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onDiscoveryObserved(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterEffectStarted(StarterEffectStarted typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onEffectStarted", "OnEventHandler", typedEvent);
+    starterProject.onEffectStarted(typedEvent);
+  }
+
+  private void bufferEvent_StarterInstallFailed(StarterInstallFailed typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterInstallFailed",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onStarterInstallFailed(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onInstallFailed", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onInstallFailed(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterInstalled(StarterInstalled typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(starterProject, "starterProject", "onInstalled", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onInstalled(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterMenuRequested(StarterMenuRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        starterProject, "starterProject", "onMenuRequested", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onMenuRequested(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterProjectOpened(StarterProjectOpened typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterProjectOpened",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onStarterProjectOpened(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onProjectOpened", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onProjectOpened(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StarterReviewAnswered(StarterReviewAnswered typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        onboardingProposal,
+        "onboardingProposal",
+        "onStarterReviewAnswered",
+        "OnEventHandler",
+        typedEvent);
+    isDirty_onboardingProposal |= onboardingProposal.onStarterReviewAnswered(typedEvent);
+    changedAcc |= isDirty_onboardingProposal;
+    auditInvocation(
+        starterProject, "starterProject", "onReviewAnswered", "OnEventHandler", typedEvent);
+    isDirty_starterProject |= starterProject.onReviewAnswered(typedEvent);
+    changedAcc |= isDirty_starterProject;
+  }
+
+  private void bufferEvent_StatusShown(StatusShown typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(operationGate, "operationGate", "onStatusShown", "OnEventHandler", typedEvent);
+    isDirty_operationGate |= operationGate.onStatusShown(typedEvent);
+    changedAcc |= isDirty_operationGate;
+    auditInvocation(
+        effectOutcomes, "effectOutcomes", "onStatusShown", "OnEventHandler", typedEvent);
+    changedAcc |= effectOutcomes.onStatusShown(typedEvent);
+  }
+
+  private void bufferEvent_TimeOrderObserved(TimeOrderObserved typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        logEvidence, "logEvidence", "onTimeOrderObserved", "OnEventHandler", typedEvent);
+    isDirty_logEvidence |= logEvidence.onTimeOrderObserved(typedEvent);
+    changedAcc |= isDirty_logEvidence;
+  }
+
+  private void bufferEvent_ViewFilterChanged(ViewFilterChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        pairingQualifier, "pairingQualifier", "onViewFilterChanged", "OnEventHandler", typedEvent);
+    changedAcc |= pairingQualifier.onViewFilterChanged(typedEvent);
+    auditInvocation(
+        recordsView, "recordsView", "onViewFilterChanged", "OnEventHandler", typedEvent);
+    isDirty_recordsView |= recordsView.onViewFilterChanged(typedEvent);
+    changedAcc |= isDirty_recordsView;
+    auditInvocation(
+        assistantLoop, "assistantLoop", "onViewFilterChanged", "OnEventHandler", typedEvent);
+    isDirty_assistantLoop |= assistantLoop.onViewFilterChanged(typedEvent);
+    changedAcc |= isDirty_assistantLoop;
+  }
+
+  private void bufferEvent_WalkAcknowledged(WalkAcknowledged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkAcknowledged", "OnEventHandler", typedEvent);
+    walkPlayback.onWalkAcknowledged(typedEvent);
+  }
+
+  private void bufferEvent_WalkDefinitionChanged(WalkDefinitionChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkDefinitionChanged", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkDefinitionChanged(typedEvent);
+  }
+
+  private void bufferEvent_WalkEndRequested(WalkEndRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkEndRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkEndRequested(typedEvent);
+  }
+
+  private void bufferEvent_WalkNavigated(WalkNavigated typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(walkPlayback, "walkPlayback", "onWalkNavigated", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkNavigated(typedEvent);
+  }
+
+  private void bufferEvent_WalkPlayRequested(WalkPlayRequested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkPlayRequested", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkPlayRequested(typedEvent);
+    auditInvocation(
+        projectReopenOffer,
+        "projectReopenOffer",
+        "onWalkPlayRequested",
+        "OnEventHandler",
+        typedEvent);
+    changedAcc |= projectReopenOffer.onWalkPlayRequested(typedEvent);
+  }
+
+  private void bufferEvent_WalkStepPrepared(WalkStepPrepared typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkStepPrepared", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkStepPrepared(typedEvent);
+  }
+
+  private void bufferEvent_WalkTargetsLit(WalkTargetsLit typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(walkPlayback, "walkPlayback", "onWalkTargetsLit", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkTargetsLit(typedEvent);
+  }
+
+  private void bufferEvent_WalkViewApplied(WalkViewApplied typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkViewApplied", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkViewApplied(typedEvent);
+  }
+
+  private void bufferEvent_WalkViewChanged(WalkViewChanged typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(
+        walkPlayback, "walkPlayback", "onWalkViewChanged", "OnEventHandler", typedEvent);
+    changedAcc |= walkPlayback.onWalkViewChanged(typedEvent);
+  }
+
+  private void bufferEvent_Activated(Activated typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "activate", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.activate(typedEvent);
+  }
+
+  private void bufferEvent_Checked(Checked typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "checked", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.checked(typedEvent);
+  }
+
+  private void bufferEvent_Finished(Finished typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "finished", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.finished(typedEvent);
+  }
+
+  private void bufferEvent_OfferLoaded(OfferLoaded typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "offer", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.offer(typedEvent);
+  }
+
+  private void bufferEvent_Requested(Requested typedEvent) {
+    auditEvent(typedEvent);
+    auditInvocation(sessionRecovery, "sessionRecovery", "request", "OnEventHandler", typedEvent);
+    changedAcc |= sessionRecovery.request(typedEvent);
+  }
+  //SIZE-BOUNDED DISPATCH PARTS - END
   private void auditEvent(Object typedEvent) {
     clock.eventReceived(typedEvent);
     eventLogger.eventReceived(typedEvent);
@@ -7746,8 +9970,9 @@ public class SessionProcessor
     eventLogger.eventReceived(typedEvent);
   }
 
-  private void auditInvocation(Object node, String nodeName, String methodName, Object typedEvent) {
-    eventLogger.nodeInvoked(node, nodeName, methodName, typedEvent);
+  private void auditInvocation(
+      Object node, String nodeName, String methodName, String annotation, Object typedEvent) {
+    eventLogger.nodeInvoked(node, nodeName, methodName, annotation, typedEvent);
   }
 
   private void initialiseAuditor(Auditor auditor) {
@@ -7796,13 +10021,27 @@ public class SessionProcessor
     auditor.nodeRegistered(walkPlayback, "walkPlayback");
   }
 
-  private void beforeServiceCall(String functionDescription) {
-    functionAudit.setFunctionDescription(functionDescription);
-    auditEvent(functionAudit);
+  /**
+   * The head of an exported service call: refused inside a call of this processor (a service
+   * returns a value, so it cannot be queued) and while a failed call is closed, naming the method
+   * by its signature on one line; then a buffered batch is calculated, a call of its own, and the
+   * call starts. The call opens its audit record inside its try.
+   */
+  private void beforeServiceCall(String functionDescription, String method) {
+    if (processing) {
+      throw new IllegalStateException(
+          closing
+              ? method + " called from an @AfterFailedEvent method"
+              : method
+                  + " called inside an event cycle of this processor"
+                  + "; queue an event from the node instead, which runs after the current one, or call the other node directly if you hold a reference to it (an ordinary Java call, which does not trigger that node's dependants)");
+    }
     if (buffering) {
       triggerCalculation();
     }
+    functionAudit.setFunctionDescription(functionDescription);
     processing = true;
+    changedAcc = false;
   }
 
   private void afterServiceCall() {
@@ -7813,22 +10052,23 @@ public class SessionProcessor
 
   /**
    * DataFlow.runInEventCycle: run a host's action as an event cycle, with auditEvent as its audit
-   * context. A buffered calculation runs first (it closes its own record), then the cycle opens
-   * with the caller's event and the action runs; then the cycle is closed and what the action
-   * queued is dispatched. A failed action's cycle is still closed and its queued work is not
-   * dispatched; a throw while closing or draining fails the cycle (failedCycle). The action's own
-   * exception is the one the caller sees, and a finally clears processing. auditEvent is dispatched
-   * to no node and marks nothing dirty. An auditEvent that is an Event supplies its own event time,
-   * as on the event path; any other object takes the process time. Not re-entrant. To disable the
-   * path in a generated processor, make this throw.
+   * context. A buffered calculation runs first (a call of its own), then the cycle opens with the
+   * caller's event and the action runs; then the cycle is closed and what the action queued is
+   * dispatched. A throw from the action, the close or the drain fails the cycle: it is closed once
+   * by failedCycle (failure hooks, no @AfterEvent), what it queued is discarded, and the exception
+   * reaches the caller. auditEvent is dispatched to no node and marks nothing dirty. An auditEvent
+   * that is an Event supplies its own event time, as on the event path; any other object takes the
+   * process time. Not re-entrant. To disable the path in a generated processor, make this throw.
    *
    * <p>No @Override, deliberately: generated source must also compile against a runtime that
    * predates DataFlow.runInEventCycle (1.0.16), where this is an ordinary public method a host
    * finds on the class. From the runtime that declares it, it overrides the interface default by
-   * signature. GeneratedSourceOnOldRuntimeTest compiles freshly generated source against the oldest
-   * supported runtime so this cannot silently regress.
+   * signature.
    */
   public void runInEventCycle(Object auditEvent, Runnable action) {
+    if (closing) {
+      throw new IllegalStateException("runInEventCycle called from an @AfterFailedEvent method");
+    }
     if (processing) {
       throw new IllegalStateException(
           "runInEventCycle is not re-entrant: it was called inside an event cycle");
@@ -7837,19 +10077,24 @@ public class SessionProcessor
       triggerCalculation();
     }
     processing = true;
+    changedAcc = true;
+    boolean hostFailed = false;
     try {
+      // an Event supplies its own event time, as on the event path: the static type selects the auditors'
+      // overload, eventReceived(Event) or eventReceived(Object)
+      if (auditEvent instanceof com.telamin.fluxtion.runtime.event.Event) {
+        auditEvent((com.telamin.fluxtion.runtime.event.Event) auditEvent);
+      } else {
+        auditEvent(auditEvent);
+      }
       try {
-        // an Event supplies its own event time, as on the event path: the static type selects the auditors'
-        // overload, eventReceived(Event) or eventReceived(Object)
-        if (auditEvent instanceof com.telamin.fluxtion.runtime.event.Event) {
-          auditEvent((com.telamin.fluxtion.runtime.event.Event) auditEvent);
-        } else {
-          auditEvent(auditEvent);
-        }
         action.run();
       } catch (Throwable t) {
-        // the action failed: the cycle is still closed, as a host's own audit bracket closes its record, and
-        // what it queued is not dispatched. A throw from the close is kept as suppressed evidence.
+        // the host's own code failed, not a node: the cycle closes as a completed one, @AfterEvent included,
+        // and what the action queued is discarded, never dispatched. A throw from the close is a node's: it
+        // fails the cycle and is kept as suppressed; the action's exception reaches the caller
+        hostFailed = true;
+        callbackDispatcher.discardQueuedCallbacks();
         try {
           afterEvent();
         } catch (Throwable closeFailure) {
@@ -7858,17 +10103,17 @@ public class SessionProcessor
           }
           failedCycle(t);
         }
+        // the close runs @AfterEvent code, which can queue work: discarded too
+        callbackDispatcher.discardQueuedCallbacks();
         throw t;
       }
-      // #105: closing the cycle and draining what the action queued are part of the cycle, so a throw there
-      // fails it and the failing queued item is not left at the head of the queue for the next event
-      try {
-        afterEvent();
-        callbackDispatcher.dispatchQueuedCallbacks();
-      } catch (Throwable t) {
+      afterEvent();
+      callbackDispatcher.dispatchQueuedCallbacks();
+    } catch (Throwable t) {
+      if (!hostFailed) {
         failedCycle(t);
-        throw t;
       }
+      throw t;
     } finally {
       processing = false;
     }
@@ -7900,47 +10145,146 @@ public class SessionProcessor
   }
 
   /**
-   * The close of a cycle that failed (telaminai/fluxtion-compiler#105): framework state only, no
-   * user code. Dirty flags and fork tasks are reset so nothing of the failed cycle triggers a later
-   * one, the auditors close its record so the next cycle's record is its own, and, on a runtime
-   * that declares discardQueuedCallbacks (1.1.3+), what the cycle queued is discarded. An auditor's
-   * throw is added to the cycle's exception as suppressed.
+   * The close of a call that failed, its only close. While it runs, processing and closing are set:
+   * an event a hook raises on this processor is queued and discarded, and the other entry points
+   * refuse. The @AfterFailedEvent methods run first, dependants first, and see the dirty flags the
+   * call left; then the flags are reset, each auditor closes the record as failed, and what was
+   * queued is discarded. A throw from a hook, a trace, an auditor or the discard is added to the
+   * cause as suppressed and the next step runs.
    */
   private void failedCycle(Throwable cause) {
-    isDirty_actionListener = false;
-    isDirty_activeProject = false;
-    isDirty_aiSetup = false;
-    isDirty_assistantLoop = false;
-    isDirty_assistantMode = false;
-    isDirty_auditInstallation = false;
-    isDirty_localAgentPermission = false;
-    isDirty_localAgentSession = false;
-    isDirty_logEvidence = false;
-    isDirty_onboardingProposal = false;
-    isDirty_openBundle = false;
-    isDirty_openGraph = false;
-    isDirty_openLog = false;
-    isDirty_operationGate = false;
-    isDirty_pairing = false;
-    isDirty_recordsView = false;
-    isDirty_sessionBoundary = false;
-    isDirty_settingsReplacement = false;
-    isDirty_startPageNoLogHint = false;
-    isDirty_starterProject = false;
+    closeFailedCall(cause);
+    stopAfterFailure(cause);
+  }
 
+  private void closeFailedCall(Throwable cause) {
+    final boolean processingBefore = processing;
+    processing = true;
+    closing = true;
     try {
-      clock.processingComplete();
-      eventLogger.processingComplete();
-    } catch (Throwable t) {
-      if (t != cause) {
-        cause.addSuppressed(t);
+      changedAcc = true;
+      isDirty_actionListener = false;
+      isDirty_activeProject = false;
+      isDirty_aiSetup = false;
+      isDirty_assistantLoop = false;
+      isDirty_assistantMode = false;
+      isDirty_auditInstallation = false;
+      isDirty_localAgentPermission = false;
+      isDirty_localAgentSession = false;
+      isDirty_logEvidence = false;
+      isDirty_onboardingProposal = false;
+      isDirty_openBundle = false;
+      isDirty_openGraph = false;
+      isDirty_openLog = false;
+      isDirty_operationGate = false;
+      isDirty_pairing = false;
+      isDirty_recordsView = false;
+      isDirty_sessionBoundary = false;
+      isDirty_settingsReplacement = false;
+      isDirty_startPageNoLogHint = false;
+      isDirty_starterProject = false;
+      try {
+        clock.processingFailed(cause);
+      } catch (Throwable t) {
+        suppress(cause, t);
+      }
+      try {
+        eventLogger.processingFailed(cause);
+      } catch (Throwable t) {
+        suppress(cause, t);
+      }
+    } finally {
+      try {
+        callbackDispatcher.discardQueuedCallbacks();
+      } catch (Throwable d) {
+        suppress(cause, d);
+      }
+      closing = false;
+      processing = processingBefore;
+    }
+  }
+
+  /**
+   * A stop() a node asked for in the call that failed, or in an event raised before the stop's
+   * turn, still happens, just as it would without the failure: after the failed call is closed and
+   * its raised events are dropped, the queue holds the stops still waiting, in their turn, and
+   * nothing else. It is then run as any queue is: every request gets its turn, each as its own call
+   * (its audit record, its @AfterEvent), and an event a stop raises joins the queue as it would
+   * without the failure, at the back behind the stops still waiting, or at the front. All of it
+   * runs before the caller is given the original error. A throw from a stop, or from an event it
+   * raised, is closed as a failed call and added to the original error as suppressed; the stops
+   * left still run, in turn. start(), startComplete() and tearDown() are dropped.
+   */
+  private void stopAfterFailure(Throwable cause) {
+    while (stopsAsked > 0) {
+      final boolean processingBefore = processing;
+      processing = true;
+      try {
+        // the stops are alike, so the queue the failed call left, without its other work, is this many stops
+        for (int i = 0; i < stopsAsked; i++) {
+          callbackDispatcher.queueCall(this::stopQueued);
+        }
+        callbackDispatcher.dispatchQueuedCallbacks();
+      } catch (Throwable stopFailure) {
+        closeFailedCall(stopFailure);
+        suppress(cause, stopFailure);
+      } finally {
+        processing = processingBefore;
       }
     }
   }
 
+  private static void suppress(Throwable cause, Throwable t) {
+    if (t != cause) {
+      try {
+        cause.addSuppressed(t);
+      } catch (Throwable ignored) {
+      }
+    }
+  }
+
+  private void refuseWhileClosing(String entry) {
+    if (closing) {
+      throw new IllegalStateException(entry + " called from an @AfterFailedEvent method");
+    }
+  }
+
+  /**
+   * A lifecycle call made inside a call of this processor, by one of its nodes: it waits in turn
+   * with the events raised so far, at the back, and runs once the call is complete, its clean-up
+   * included, as a raised event does. The caller returns normally. Not while a failed call is
+   * closed: the call is refused there.
+   */
+  private boolean queuedInCycle(String entry, Runnable call) {
+    if (!processing || closing) {
+      return false;
+    }
+    callbackDispatcher.queueCall(call);
+    return true;
+  }
+
+  /**
+   * The head of a lifecycle call: refused while a failed call is closed, and inside a call of this
+   * processor, whose state it would otherwise end early (a start, startComplete, stop or tearDown
+   * is queued there instead); then a buffered batch is calculated, a call of its own, so the batch,
+   * and what it raised, runs before the lifecycle methods and is not reset by them.
+   */
+  private void beforeLifecycle(String entry) {
+    refuseWhileClosing(entry);
+    if (processing) {
+      throw new IllegalStateException(entry + " called inside an event cycle of this processor");
+    }
+    if (buffering) {
+      triggerCalculation();
+    }
+  }
+
   @Override
+  @com.telamin.fluxtion.runtime.annotations.OnBatchPause
   public void batchPause() {
+    beforeLifecycle("batchPause");
     processing = true;
+    changedAcc = true;
     try {
       auditEvent(Lifecycle.LifecycleEvent.BatchPause);
 
@@ -7955,8 +10299,11 @@ public class SessionProcessor
   }
 
   @Override
+  @com.telamin.fluxtion.runtime.annotations.OnBatchEnd
   public void batchEnd() {
+    beforeLifecycle("batchEnd");
     processing = true;
+    changedAcc = true;
     try {
       auditEvent(Lifecycle.LifecycleEvent.BatchEnd);
       effectQueue.performRequestedEffects();
@@ -7968,6 +10315,11 @@ public class SessionProcessor
     } finally {
       processing = false;
     }
+  }
+
+  //change report: whether a counted call of the most recent call into this processor answered true or returned nothing
+  public boolean changedOnLastRun() {
+    return changedAcc;
   }
 
   @Override

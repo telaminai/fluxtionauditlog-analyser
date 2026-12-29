@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * 1.0.45 exporter untouched and was split by the reader: one real runtime record read as two, and with
  * {@code recordEndTime=false} as <b>COMPLETE with no marker ever written</b>. A payload forged the verdict.
  *
- * <p>So this test drives the real pieces end to end: a real fluxtion-runtime 1.0.16 {@code LogRecord}
+ * <p>So this test drives the real pieces end to end: a real current-runtime {@code LogRecord}
  * carrying the payload in a node value, the real {@code YamlContainerWriter} from the published
  * {@code svc-admin-web} 1.0.45 jar, and every store that frames text — heap, mapped and Follow. Each hostile
  * variant must read exactly as its benign control does.
@@ -107,12 +107,32 @@ class ExporterFramingAgreementTest {
 
     @Test
     void theReleasedExporterReallyLeavesABomSeparatorUnescaped() throws Exception {
-        String out = exportRuntimeRecord("DEMO\n" + BOM + "---\n" + MARKER_LINES, false);
+        String out = export(legacy("bom-record.txt"));
+        assertEquals(legacy("bom-export.yaml"), out, "the real 1.0.45 export still matches the legacy bytes");
         assertTrue(out.contains(BOM + "---"),
                 "precondition: 1.0.45 does not escape a BOM'd separator. If this fails the exporter has "
                         + "changed its escape, and the reader may now widen to match — test the two together");
-        String plain = exportRuntimeRecord("DEMO\n---\n" + MARKER_LINES, false);
+        String plain = export(legacy("plain-record.txt"));
+        assertEquals(legacy("plain-export.yaml"), plain);
         assertTrue(plain.contains("\\---"), "precondition: 1.0.45 DOES escape a plain separator (#39)");
+    }
+
+    private static String legacy(String name) throws Exception {
+        try (var input = ExporterFramingAgreementTest.class.getResourceAsStream("/exporter-legacy-1.1.0/" + name)) {
+            assertNotNull(input, name);
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    @Test
+    void legacyExporterBytesKeepOneRecordAndCannotForgeCompletion(@TempDir Path dir) throws Exception {
+        for (String kind : new String[]{"bom", "plain"}) {
+            String text = legacy(kind + "-export.yaml");
+            Read expected = new Read(1, StreamEnd.State.UNKNOWN);
+            assertEquals(expected, heap(text), kind + " heap");
+            assertEquals(expected, mapped(dir, kind + "-mapped.yaml", text), kind + " mapped");
+            assertEquals(expected, follow(dir, kind + "-follow.yaml", text), kind + " follow");
+        }
     }
 
     @Test

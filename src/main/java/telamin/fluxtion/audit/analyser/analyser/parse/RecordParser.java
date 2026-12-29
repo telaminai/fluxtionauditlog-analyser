@@ -49,6 +49,8 @@ public final class RecordParser {
         RecordHeader header = RecordHeader.EMPTY;
         Long eventTime = null, logTime = null, endTime = null;
         String groupingId = null, event = null, eventType = null, eventToString = null, thread = null;
+        Boolean failed = null;
+        String failure = null;
         StringBuilder nodeLogs = new StringBuilder();
         // Block extraction strips CRs and skips comments; retain the original line positions so the
         // tokenizer's spans address rawText, not its normalised intermediate block.
@@ -120,6 +122,12 @@ public final class RecordParser {
                         case "eventType":    eventType = header(val, decodeHeader, false); sawFields = true; break;
                         case "eventToString":eventToString = header(val, decodeHeader, false); sawFields = true; break;
                         case "thread":       thread = header(val, decodeHeader, false); sawFields = true; break;
+                        case "failed":
+                            if ("true".equals(val)) failed = Boolean.TRUE;
+                            else if ("false".equals(val)) failed = Boolean.FALSE;
+                            sawFields = true;
+                            break;
+                        case "failure":      failure = header(val, decodeHeader, false); sawFields = true; break;
                         default: /* unknown top-level scalar: ignore, keep in rawText */
                     }
                 }
@@ -145,6 +153,8 @@ public final class RecordParser {
                 .groupingId(groupingId)
                 .event(event)
                 .eventType(eventType)
+                .failed(failed)
+                .failure(failure)
                 .textEncoding(encoding)
                 .recordDeclaredEncoding(recordDeclared)
                 .eventToString(eventToString)

@@ -24,7 +24,7 @@ It is standalone — **not** a module of the analyser build, which keeps FlatLaf
 runtime dependency and stops CI needing a Fluxtion toolchain to run unit tests.
 
 > **Regenerating the graph needs compiler sign-in** — run
-> `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login`
+> `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login`
 > once per machine (in CI, set `FLUXTION_API_TOKEN`). The compiler is closed-source and the `scan` goal calls the hosted source-gen
 > service. The generated processor is
 > **checked in**, as the starter intends, so regenerating just the *audit log* works from a bare checkout.

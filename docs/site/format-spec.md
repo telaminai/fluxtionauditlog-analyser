@@ -250,6 +250,8 @@ eventLogRecord:
 | `event` | string | MAY be present. The event class name or trigger type. |
 | `eventToString` | string | MAY be present. The event's `toString()`. When it is a Java method signature the record is an **exported call** and its dimension is the callback name (§5). Kept whole; never re-split on inner `:`. |
 | `groupingId` | string | MAY be present; the literal `null` reads as absent. |
+| `failed` | boolean | MAY be present. Bare `true` or `false` is a recorded claim; absence is unknown, never inferred success. |
+| `failure` | string | MAY be present. The exception class recorded by the producer, not its message. Runtime 1.2.0 writes it for a failed cycle; the binary reader also exposes the wire FAILURE entry as these record fields. |
 | `thread` | string | MAY be present. Wins over the header's thread when both are given. |
 | `nodeLogs` | list | SHOULD be present. The cycle's contributions, §3–§4. |
 | anything else | — | **Ignored, never rejected.** A newer producer MUST NOT break an older analyser; an emitter MAY add fields, and MUST NOT expect them to mean anything yet. |

@@ -33,7 +33,7 @@ class LegacyKeyNoticeTest {
         // review B1: the build sign-in (plugin 1.3.4) — never AI ▸ Compiler account…, which does not sign builds in;
         // on builder 1.0.90 nothing reads the key file, so the notice may say so, and that it can be deleted
         assertTrue(notice.contains(telamin.fluxtion.audit.analyser.analyser.config.CompilerSignIn.LOGIN), notice);
-        assertTrue(notice.contains("fluxtion-maven-plugin:1.3.4:login"), notice);
+        assertTrue(notice.contains("fluxtion-maven-plugin:1.3.5:login"), notice);
         assertFalse(notice.contains("Compiler account"), "the in-app sign-in does not authorise builds: " + notice);
         assertTrue(notice.contains("can be deleted"), notice);
         assertTrue(notice.contains("no longer read"), notice);

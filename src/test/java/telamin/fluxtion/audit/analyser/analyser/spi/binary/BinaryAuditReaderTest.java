@@ -605,9 +605,16 @@ class BinaryAuditReaderTest {
         Path b = binary(dir, "b.flxa", r -> { r.addTrace("n"); r.addRecord("n", "@invoked", 99); });   // the other order
         var ra = parseOnly(a);
         var rb = parseOnly(b);
-        for (var r : List.of(ra, rb)) {
-            NodeLogAssert(r);
-        }
+        // A TRACE starts its own invocation, including in old binary logs. It cannot claim that
+        // earlier business entries belonged to that invocation (owner decision, 2026-12-29).
+        assertEquals(2, ra.nodeLogs().size());
+        assertFalse(ra.nodeLogs().get(0).traced());
+        assertEquals(1, ra.nodeLogs().get(0).entries().size());
+        assertTrue(ra.nodeLogs().get(1).traced());
+        assertTrue(ra.nodeLogs().get(1).entries().isEmpty(), "the marker is metadata, not a business value");
+        assertTrue(telamin.fluxtion.audit.analyser.analyser.topology.AuditTrace.ran(ra.nodeLogs().get(1)));
+        assertFalse(telamin.fluxtion.audit.analyser.analyser.topology.AuditTrace.tracesEveryInvocation(ra));
+        NodeLogAssert(rb);
         assertEquals("42", ra.nodeLogs().get(0).last("@invoked").rawValue(), "the business value, not the marker");
         assertEquals("99", rb.nodeLogs().get(0).last("@invoked").rawValue());
         var rows = telamin.fluxtion.audit.analyser.analyser.diff.DiffBuilder.diff(ra, rb);

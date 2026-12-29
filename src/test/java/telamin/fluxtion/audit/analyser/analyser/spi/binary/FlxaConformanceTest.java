@@ -60,7 +60,8 @@ class FlxaConformanceTest {
 
     @Test
     void everyFixtureInTheCorpusIsExercisedHere() {
-        assertEquals(26, FlxaConformanceCorpus.names().size(), "add a test below for a new fixture");
+        assertEquals(27, FlxaConformanceCorpus.names().size(),
+                "f27 is exercised by ReleasedAuditCompatibilityTest; add a real reader assertion for each new fixture");
     }
 
     @Test

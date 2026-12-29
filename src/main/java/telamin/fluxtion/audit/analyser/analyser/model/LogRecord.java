@@ -28,6 +28,9 @@ public final class LogRecord {
      * apart from {@link #event} so nothing that matches the simple name literally changes.
      */
     private final String eventType;
+    /** Null means the record makes no failure claim; absence is never inferred success. */
+    private final Boolean failed;
+    private final String failure;
     /** The grammar this record's text was parsed under - the reader's declaration, carried so consumers can decide applicability. */
     private final telamin.fluxtion.audit.analyser.analyser.spi.AuditLogReader.TextEncoding textEncoding;
     /**
@@ -70,6 +73,8 @@ public final class LogRecord {
         this.groupingId = b.groupingId;
         this.event = b.event;
         this.eventType = b.eventType;
+        this.failed = b.failed;
+        this.failure = b.failure;
         this.textEncoding = b.textEncoding == null
                 ? telamin.fluxtion.audit.analyser.analyser.spi.AuditLogReader.TextEncoding.LEGACY : b.textEncoding;
         this.recordDeclaredEncoding = b.recordDeclaredEncoding;
@@ -129,6 +134,8 @@ public final class LogRecord {
     public String groupingId()    { return groupingId; }
     public String event()         { return event; }
     public String eventType()     { return eventType; }
+    public Boolean failed()       { return failed; }
+    public String failure()       { return failure; }
     public telamin.fluxtion.audit.analyser.analyser.spi.AuditLogReader.TextEncoding textEncoding() { return textEncoding; }
     /** @see #recordDeclaredEncoding */
     public boolean recordDeclaredEncoding() { return recordDeclaredEncoding; }
@@ -168,6 +175,8 @@ public final class LogRecord {
         private String groupingId, event, eventType, eventToString, thread, logger, level, headerTime;
         private telamin.fluxtion.audit.analyser.analyser.spi.AuditLogReader.TextEncoding textEncoding;
         private boolean recordDeclaredEncoding;
+        private Boolean failed;
+        private String failure;
         private EventKind kind = EventKind.OK;
         private String callback, declaringType, eventDimension;
         private int nodeLogsCount;
@@ -184,6 +193,8 @@ public final class LogRecord {
         public Builder groupingId(String v) { this.groupingId = v; return this; }
         public Builder event(String v) { this.event = v; return this; }
         public Builder eventType(String v) { this.eventType = v; return this; }
+        public Builder failed(Boolean v) { this.failed = v; return this; }
+        public Builder failure(String v) { this.failure = v; return this; }
         public Builder textEncoding(telamin.fluxtion.audit.analyser.analyser.spi.AuditLogReader.TextEncoding v) { this.textEncoding = v; return this; }
         public Builder recordDeclaredEncoding(boolean v) { this.recordDeclaredEncoding = v; return this; }
         public Builder eventToString(String v) { this.eventToString = v; return this; }

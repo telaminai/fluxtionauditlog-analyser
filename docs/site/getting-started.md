@@ -76,7 +76,7 @@ use. To drive this window from Claude Code, Codex or another client in your term
 
 If you later **regenerate a Fluxtion processor**, that build needs **compiler sign-in**, not an assistant's key. Sign
 the build in once per machine, in a terminal:
-`mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login`
+`mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login`
 (in a project whose pom declares the plugin, `./mvnw fluxtion:login`
 works too); in CI, set `FLUXTION_API_TOKEN`, plus `FLUXTION_COMPILER_URL` only for a compiler other than the managed one. **AI ▸ Compiler account…** shows your compiler account (plan, usage, signed-in email); it shares the machine sign-in with builds, while environment and property overrides can select another account.
 The old Fluxtion API key route is closed. Existing generated processors and the bundled demo run without signing in.
@@ -149,14 +149,14 @@ The **Account** row is the account ID for this Analyser connection. **Copy detai
 compiler service and effective limits without the credential or email. Maven and CI can override the shared sign-in;
 viewing this dialog alone does not prove which account an external build uses.
 
-For a CLI build, use a Maven plugin version containing the new `account` goal (not released 1.3.4):
+For a CLI build, use Maven plugin 1.3.5, which includes the `account` goal:
 
 ```sh
 mvn fluxtion:account
 ```
 
 Run it in the failed build's project and environment, with the same compiler URL setting. Outside a configured
-project, use `mvn com.telamin.fluxtion:fluxtion-maven-plugin:<version>:account` with that version. It reports the
+project, use `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:account`. It reports the
 server-confirmed account ID, credential source and current limits without generating. CI's `FLUXTION_API_TOKEN`
 takes precedence over saved Maven sign-in. The command does not inspect the Analyser's credential.
 

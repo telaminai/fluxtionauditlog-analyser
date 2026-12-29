@@ -222,6 +222,8 @@ public final class BinaryAuditReader implements AuditLogReader {
         private String eventType;
         private String eventTypeFqn;
         private int pending;
+        private boolean failed;
+        private String failureClass;
 
         RecordTextRenderer(Consumer<String> sink) {
             this.sink = sink;
@@ -263,6 +265,8 @@ public final class BinaryAuditReader implements AuditLogReader {
             eventType = simpleName(type);
             eventTypeFqn = type;
             pending = entryCount;
+            failed = false;
+            failureClass = null;
             nodeLines.clear();
             currentNode.setLength(0);
             openNode = null;
@@ -275,9 +279,16 @@ public final class BinaryAuditReader implements AuditLogReader {
 
         @Override
         public void onEntry(int nodeId, String node, int keyId, String key, int tag, long rawBits) {
-            // Consecutive entries for one node become one nodeLogs line, which is how the text format
-            // groups them; the writer emits a node's entries together.
-            if (openNode == null || !openNode.equals(node)) {
+            // A wire TRACE starts a new invocation, even when the same node was called last.
+            // Values within that invocation stay together; method names alone never imply a boundary.
+            boolean trace = tag == BinaryRecordDecoder.TAG_TRACE && keyId == 0;
+            if (tag == BinaryRecordDecoder.TAG_FAILURE
+                    && BinaryRecordDecoder.FAILURE_NODE.equals(node)
+                    && BinaryRecordDecoder.FAILURE_KEY.equals(key)) {
+                failed = true;
+                failureClass = BinaryRecordDecoder.renderValue(tag, rawBits, this::nameById);
+            }
+            if (openNode == null || !openNode.equals(node) || trace) {
                 closeNode();
                 openNode = node;
                 currentNode.append("    - ").append(name(node)).append(": {");
@@ -401,8 +412,12 @@ public final class BinaryAuditReader implements AuditLogReader {
                     .append("  eventTime: ").append(eventTime).append('\n')
                     .append("  logTime: ").append(logTime).append('\n')
                     .append("  event: ").append(oneLine(eventType)).append('\n')
-                    .append("  eventType: ").append(oneLine(eventTypeFqn)).append('\n')
-                    .append("  nodeLogs:\n");
+                    .append("  eventType: ").append(oneLine(eventTypeFqn)).append('\n');
+            if (failed) {
+                out.append("  failed: true\n")
+                        .append("  failure: ").append(oneLine(failureClass)).append('\n');
+            }
+            out.append("  nodeLogs:\n");
             for (String line : nodeLines) {
                 out.append(line).append('\n');
             }

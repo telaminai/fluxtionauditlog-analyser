@@ -34,7 +34,7 @@ import telamin.fluxtion.audit.analyser.analyser.session.node.SessionBoundary;
  * never resolves {@code fluxtion-builder} at all. Regenerate with:
  *
  * <pre>
- *   mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login   # once per machine: build sign-in
+ *   mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login   # once per machine: build sign-in
  *   mvn -Pregen process-classes      # needs that sign-in (CI: FLUXTION_API_TOKEN)
  *   mvn test                         # GeneratedSourceIsPublishableTest tells you what to strip
  * </pre>

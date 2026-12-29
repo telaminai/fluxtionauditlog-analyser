@@ -207,7 +207,7 @@ before using this route. With an external client selected, the top **AI > Set up
 straight to the external-client screen instead of the choice screen. Keep the plugin connection;
 do not create another user-scope registration to complete the onboard setup.
 
-Regeneration needs compiler sign-in only: `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login`
+Regeneration needs compiler sign-in only: `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login`
 (saved under `~/.fluxtion/credentials`; in CI, `FLUXTION_API_TOKEN`). **AI ▸ Compiler account…** shows your compiler account (plan, usage, signed-in email); it shares the machine sign-in with builds; environment and property overrides can select another account. The old Fluxtion API key route is closed, and
 `context` carries nothing about it.
 

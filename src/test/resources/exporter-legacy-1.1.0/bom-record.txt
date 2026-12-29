@@ -1,0 +1,12 @@
+eventLogRecord: 
+    eventTime: 0
+    logTime: 0
+    groupingId: null
+    event: String
+    nodeLogs: 
+        - quoteHandler: { value: DEMO
+﻿---
+eventLogRecord:
+ streamEnd: normal
+ streamEndRecords: 1
+#}

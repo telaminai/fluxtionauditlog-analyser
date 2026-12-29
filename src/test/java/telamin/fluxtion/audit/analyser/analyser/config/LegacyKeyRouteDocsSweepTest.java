@@ -211,7 +211,7 @@ class LegacyKeyRouteDocsSweepTest {
                 + ".\n\nA 1.3.10 login is newer: `mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.10:login`.");
         texts.put("c.md", "To regenerate a processor, sign in with AI ▸ Compiler account…");
         texts.put("d.md", "In the analyser, **AI ▸ Compiler account…** signs in the same way.");
-        assertEquals(List.of("a.md: login with plugin 1.3.3, before 1.3.4",
+        assertEquals(List.of("a.md: login with plugin 1.3.3, before 1.3.5",
                 "a.md: FLUXTION_COMPILER_URL presented as required",
                 "a.md: runtime builds need no -Dfluxtion.remote flags"), incompleteSignIn(texts));
         assertEquals(List.of("c.md: signinwithaicompileraccount", "d.md: compileraccount…signsin"), inAppClaims(texts));

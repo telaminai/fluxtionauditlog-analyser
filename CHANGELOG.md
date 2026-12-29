@@ -6,6 +6,14 @@ Add a line under **[Unreleased]** with every user-visible change; the release wo
 
 ## [Unreleased]
 
+### Changed
+
+- Use Fluxtion runtime 1.2.0 and compiler 1.1.0; compiler sign-in instructions name Maven plugin 1.3.5.
+
+### Fixed
+
+- Binary audit failures show their exception class. Two calls on one node now show two entries instead of one, including in older binary logs: each wire TRACE starts its own invocation. Text audit `failed` and `failure` fields are retained; an absent failure field does not claim success.
+
 ## [1.42.3] - 2026-11-09
 
 ### Fixed

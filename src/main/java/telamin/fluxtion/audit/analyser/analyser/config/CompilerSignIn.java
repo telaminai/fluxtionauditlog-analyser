@@ -17,8 +17,8 @@ package telamin.fluxtion.audit.analyser.analyser.config;
  */
 public final class CompilerSignIn {
 
-    /** The first plugin whose login needs no URL and whose builds have no key fallback. */
-    public static final String PLUGIN_VERSION = "1.3.4";
+    /** The plugin used by this build; CompilerSignInVersionTest checks the POM and this instruction together. */
+    public static final String PLUGIN_VERSION = "1.3.5";
 
     /** Sign a machine's builds in, from any directory. */
     public static final String LOGIN = "mvn com.telamin.fluxtion:fluxtion-maven-plugin:" + PLUGIN_VERSION + ":login";

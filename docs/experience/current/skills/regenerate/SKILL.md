@@ -16,7 +16,7 @@ rounds have produced confident, wrong reports in both directions.
 Hosted generation goes only through compiler sign-in (the old API key route is closed):
 
 ```
-mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.4:login   once per machine: approve the sign-in in your browser
+mvn com.telamin.fluxtion:fluxtion-maven-plugin:1.3.5:login   once per machine: approve the sign-in in your browser
 FLUXTION_API_TOKEN                                           in CI: the token set as a secret, never committed
 ```
 
