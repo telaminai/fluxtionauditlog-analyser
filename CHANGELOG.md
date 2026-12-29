@@ -8,6 +8,7 @@ Add a line under **[Unreleased]** with every user-visible change; the release wo
 
 ### Fixed
 
+- Assistant setup asks for one restart after connection changes, so a removed connection is not left loaded beside the plugin server.
 - Assistant setup instructions lead with ask, approve and reconnect, and describe the plugin-pinned release without an outdated version claim.
 
 ## [1.43.0] - 2026-12-29

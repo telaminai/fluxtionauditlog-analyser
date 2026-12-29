@@ -56,10 +56,13 @@ class DocsExternalAccessClaimsTest {
         assertFalse(page.contains("did not establish this timing target"));
         int ask = page.indexOf("## 1. Ask");
         int approve = page.indexOf("## 2. Approve");
-        int reconnect = page.indexOf("## 3. Reconnect and check");
+        int restart = page.indexOf("## 3. Restart once and check");
         int installed = page.indexOf("## What is installed");
-        assertTrue(ask >= 0 && ask < approve && approve < reconnect && reconnect < installed,
-                "Ask, Approve and Reconnect precede What is installed");
+        assertTrue(ask >= 0 && ask < approve && approve < restart && restart < installed,
+                "Ask, Approve and Restart precede What is installed");
+        String restartStep = page.substring(restart, installed);
+        assertTrue(restartStep.contains("/exit"), "Restart step names /exit");
+        assertTrue(restartStep.contains("claude --continue"), "Restart step names claude --continue");
         assertFalse(page.contains("Publication pending"));
         assertFalse(page.contains("Requires the starter audit-export fix"));
         assertTrue(page.contains("/mcp reconnect plugin:fluxtion-analyser:fluxtion-analyser"));

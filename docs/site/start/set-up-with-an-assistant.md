@@ -29,17 +29,26 @@ Compiler sign-in is optional for setup and needed for processor generation. Sign
 free-plan limits apply. If you choose it, approve the short code in your browser. Never paste a token or
 credential file into the conversation.
 
-## 3. Reconnect and check
+## 3. Restart once and check
 
-When the assistant asks, run this in the same Claude Code session:
+After setup installs or updates the connection, the assistant asks for one restart.
+In Claude Code, enter:
 
 ```text
-/mcp reconnect plugin:fluxtion-analyser:fluxtion-analyser
+/exit
 ```
+
+Then, from the terminal in the same directory and profile, run:
+
+```bash
+claude --continue
+```
+
+Say **finish the Analyser setup**. Restarting clears old connections that the previous session may still hold.
 
 Ask the assistant to call its native **`analyser_context`** tool and check for **`ok: true`**.
 Setup is complete only after that call succeeds; the setup helper's diagnostic check is not enough.
-A sign-in-only rerun keeps an already confirmed connection.
+A no-change or sign-in-only rerun keeps an already confirmed connection.
 
 ## What is installed
 
@@ -121,9 +130,9 @@ shell profile. To build outside the assistant, select this JDK with JAVA_HOME an
        assistant also shows you. Approve it there. A build credential, readable only by you, is saved in
        `~/.fluxtion/credentials` by default. Signing in charges nothing; free-plan limits apply. Skipping or
        declining sign-in leaves the analyser setup in place.
-    5. **Connect.** With the plugin, the assistant asks you to run
-       `/mcp reconnect plugin:fluxtion-analyser:fluxtion-analyser` in the same interactive session. A sign-in-only
-       rerun keeps an already confirmed connection. The URL route uses the restart described above.
+    5. **Restart once.** After installation, bridge preparation or removal of an old user entry, enter `/exit`,
+       then run `claude --continue` in the same directory and profile. Say **finish the Analyser setup**.
+       A no-change or sign-in-only rerun keeps an already confirmed connection. The URL route uses the same restart.
     6. **Confirm.** The assistant calls `analyser_context` itself and requires `ok: true`. Setup is complete only
        after this native call, not the setup program's diagnostic check.
 
@@ -166,7 +175,7 @@ shell profile. To build outside the assistant, select this JDK with JAVA_HOME an
     ### Upgrading an older installation
 
     Ask for setup, review its plan and approve the update to the release pinned by your installed plugin.
-    Then reconnect and confirm with `analyser_context` as above. Older Analyser releases that do not
+    Then follow the restart and native `analyser_context` check above. Older Analyser releases that do not
     understand the starter catalogue's build-sign-in declaration can offer a failing legacy check;
     update before creating a project from that catalogue.
 
@@ -186,8 +195,9 @@ shell profile. To build outside the assistant, select this JDK with JAVA_HOME an
     claude mcp remove --scope user fluxtion-analyser
     ```
 
-    If the old connection remains loaded in the current session, disable that user-scope connection in `/mcp`;
-    keep the plugin server, reconnect it and ask for its native `analyser_context` check.
+    After removing the old entry, restart once with `/exit`, then `claude --continue` in the same directory and
+    profile. Do not choose between two similar loaded server names: the old session may still hold the removed
+    connection. Ask for the native `analyser_context` check after restarting.
 
     **Tool names differ with the plugin.** They start `mcp__plugin_fluxtion-analyser_fluxtion-analyser__` instead of
     `mcp__fluxtion-analyser__`. If your Claude Code settings allow the analyser's tools by name, or a script calls
