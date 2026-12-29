@@ -17,7 +17,7 @@ Add a line under **[Unreleased]** with every user-visible change; the release wo
 ### Fixed
 
 - Binary audit failures show their exception class. Two calls on one node now show two entries instead of one, including in older binary logs: each wire TRACE starts its own invocation. Text audit `failed` and `failure` fields are retained and shown in the Logical view too; an absent failure field does not claim success.
-- Assistant context no longer lists machine bundle history or discloses private recovery inputs or a previous log's capture details. The open project's own exchange folder stays discoverable, excluding links outside that project. The person's history and recovery explanations remain on the start page; picture and reel capture withholds surfaces displaying that private history.
+- Assistant context no longer lists machine bundle history or discloses private recovery inputs or a previous log's capture details. The open project's own exchange folder stays discoverable, excluding links outside that project. Recovery for the same open profile retains its input paths and reasons, including deliberately opened external files. The person's history and recovery explanations remain on the start page; picture and reel capture withholds surfaces displaying that private history.
 
 ## [1.42.3] - 2026-11-09
 

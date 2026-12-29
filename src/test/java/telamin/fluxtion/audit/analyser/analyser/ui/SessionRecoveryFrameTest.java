@@ -100,7 +100,14 @@ class SessionRecoveryFrameTest {
             executor = field(frame, "actionExecutor", ActionExecutor.class);
             act("open", Map.of("project", profile.toString()));
             var withheld = await(c -> "unavailable".equals(map(c.get("restoration")).get("state")));
-            var restoration = map(withheld.get("restoration"));
+            var assistantRecovery = map(withheld.get("restoration"));
+            for (String privateKey : List.of("inputs", "capturedBy", "capturedAt"))
+                assertFalse(assistantRecovery.containsKey(privateKey), "another profile's details stay private");
+            assertFalse(assistantRecovery.toString().contains("external.yml"));
+            var humanMethod = MainFrame.class.getDeclaredMethod("startPageContext", Map.class);
+            humanMethod.setAccessible(true);
+            var human = map(edt(() -> humanMethod.invoke(frame, withheld)));
+            var restoration = map(human.get("restoration"));
             assertEquals("different profile at this path", restoration.get("capturedBy"), restoration.toString());
             assertTrue(String.valueOf(restoration.get("message")).contains("captured by a different profile"), restoration.toString());
             assertNotNull(restoration.get("capturedAt"), "the withheld session says when it was captured");
@@ -257,6 +264,29 @@ class SessionRecoveryFrameTest {
             assertEquals(design.toRealPath().toString(),map(result.get("design")).get("file"));
             assertTrue(map(result.get("restoration")).get("message").toString().contains("Log set withheld"));
         } finally { delayed.release.countDown(); stop(); }
+    }
+
+    @Test void ownSessionKeepsExternalInputsUntilProjectClosed() throws Exception {
+        start();
+        try {
+            Path outside = Files.copy(log, Files.createDirectories(tmp.resolve("DEMO-external-logs"))
+                    .resolve("DEMO-owned-session.yml")).toRealPath();
+            act("open", Map.of("log", outside.toString(), "format", "yaml"));
+            await(c -> c.containsKey("log"));
+            act("open", Map.of("close", "project"));
+            act("open", Map.of("project", profile.toString()));
+            var offered = await(c -> "offered".equals(map(c.get("restoration")).get("state")));
+            var recovery = map(offered.get("restoration"));
+            assertEquals("same profile", recovery.get("capturedBy"),
+                    "the open project's own session is visible before acceptance");
+            assertTrue(String.valueOf(recovery.get("inputs")).contains(outside.toString()),
+                    "a deliberately opened external log belongs to this profile's session");
+            act("open", Map.of("close", "project"));
+            var closed = await(c -> !"checking".equals(map(c.get("restoration")).get("state")));
+            assertFalse(map(closed.get("restoration")).containsKey("inputs"),
+                    "closing the project removes its recovery disclosure");
+            assertFalse(closed.toString().contains("DEMO-owned-session.yml"));
+        } finally { stop(); }
     }
 
     private void start() throws Exception {

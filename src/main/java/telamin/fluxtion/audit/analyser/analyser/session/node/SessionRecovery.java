@@ -131,6 +131,13 @@ public class SessionRecovery implements EventLogSource {
     public Plan plan() { return plan; }
     public List<SessionResumeStore.Check> checks() { return checks; }
     public boolean verifying() { return "verifying".equals(state); }
+    /** Only the current profile's verified capture is the assistant's project session. */
+    public Map<String,Object> assistantEcho() {
+        var recovery = echo();
+        return candidate != null && "same profile".equals(identityCheck)
+                ? recovery
+                : telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(recovery);
+    }
     public Map<String,Object> echo() {
         Map<String,Object> out = new LinkedHashMap<>();
         out.put("state", state); out.put("message", message); out.put("generation", generation);

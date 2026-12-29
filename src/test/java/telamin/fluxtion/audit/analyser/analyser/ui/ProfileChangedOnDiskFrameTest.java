@@ -196,8 +196,9 @@ class ProfileChangedOnDiskFrameTest {
             AtomicReference<Map<String, Object>> ctx = new AtomicReference<>();
             onEdt(() -> ctx.set((Map<String, Object>) ((Map<String, Object>) render(f.ex, "context",
                     Map.of("sections", List.of("project"))).get("context")).get("project")));
-            assertEquals("…/" + aside.get(0).getFileName(), ((Map<String, Object>) ctx.get().get("profileOnDisk")).get("setAside"),
-                    "context says it too: " + ctx.get());
+            assertFalse(ctx.get().containsKey("profileOnDisk"),
+                    "the closed project's recovery location is private: " + ctx.get());
+            assertFalse(ctx.get().toString().contains(aside.get(0).getFileName().toString()));
         }
     }
 

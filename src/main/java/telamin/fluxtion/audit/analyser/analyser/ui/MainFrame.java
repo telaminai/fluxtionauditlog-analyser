@@ -10458,8 +10458,7 @@ public final class MainFrame extends JFrame {
             if (recovery == null || !Boolean.TRUE.equals(session().processor().sessionRecovery.echo().get("available")))
                 return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.error("No unaccepted session offer is available");
             recovery.dismiss(session().processor().sessionRecovery.generation());
-            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(
-                    session().processor().sessionRecovery.echo()));
+            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", session().processor().sessionRecovery.assistantEcho());
         }
 
         @Override public telamin.fluxtion.audit.analyser.analyser.llm.ActionResult restoreSession() {
@@ -10467,8 +10466,7 @@ public final class MainFrame extends JFrame {
             if (!Boolean.TRUE.equals(session().processor().sessionRecovery.echo().get("available")))
                 return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.error("No unaccepted session offer is available; inspect context.restoration");
             recovery.restore(session().processor().sessionRecovery.generation());
-            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(
-                    session().processor().sessionRecovery.echo()));
+            return telamin.fluxtion.audit.analyser.analyser.llm.ActionResult.ok("open", "restoration", session().processor().sessionRecovery.assistantEcho());
         }
 
         @Override
@@ -11667,8 +11665,7 @@ public final class MainFrame extends JFrame {
             out.put("handoff", handoff.toContext(project.hasProject()));
             if (session != null) {
                 out.put("design", session.processor().designSession.echo());
-                out.put("restoration", telamin.fluxtion.audit.analyser.analyser.llm.AssistantDisclosure.restoration(
-                        session.processor().sessionRecovery.echo()));
+                out.put("restoration", session.processor().sessionRecovery.assistantEcho());
             }
             if (!designWentOut.isEmpty()) out.put("designSpotlights", Map.of("wentOut", java.util.List.copyOf(designWentOut)));
             // M38.3: the environments the project declares, so an agent can name one when it opens a log

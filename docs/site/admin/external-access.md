@@ -25,6 +25,8 @@ creation ([Security model ▸ What an assistant can do](security.md#what-an-assi
 
 When no project is open, a connected assistant can see the names of reports, walks and processor definitions saved in your own settings; opening a project limits those lists to that project.
 
+For the open project, a recovery capture verified as belonging to the same profile keeps its input paths and restore reasons visible to the assistant, including files you opened from outside the project folder; no-project captures and captures belonging to a different or unknown profile remain private.
+
 ## Turn it on, and off
 
 Turning it on asks first, from every door below, with **Cancel** as the default; turning it off is one click and

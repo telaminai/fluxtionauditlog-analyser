@@ -78,7 +78,8 @@ final class UsabilityBudgets {
     }
 
     /** Always-visible chrome words in each key state's region, at most. */
-    static final Map<String, Integer> WORDS = Map.of("S1", s1Words(System.getProperty("os.name")), "S2", 6, "S3", 26);
+    // Owner approved 2026-12-29: S3 26 -> 27 for the stable recordIndex column header.
+    static final Map<String, Integer> WORDS = Map.of("S1", s1Words(System.getProperty("os.name")), "S2", 6, "S3", 27);
 
     /** Clipped strings in each key state's region, at most: none. */
     static final Map<String, Integer> CLIPPED = Map.of("S1", 0, "S2", 0, "S3", 0);

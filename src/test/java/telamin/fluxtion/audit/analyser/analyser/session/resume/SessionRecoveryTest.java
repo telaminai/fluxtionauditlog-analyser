@@ -181,6 +181,29 @@ class SessionRecoveryTest {
                 echo.get("inputs"), "a withheld offer discloses the inputs it would have restored: " + echo);
     }
 
+    @Test void onlyTheCurrentProfilesVerifiedSessionDisclosesItsRecoveryDetail() {
+        var driver = new SessionDriver(e -> { throw new AssertionError("no effects"); }, new SessionAuditSink());
+        var node = driver.processor().sessionRecovery;
+        var saved = snapshot("A");
+        driver.submit(new ResumeEvents.Activated("A"));
+        driver.submit(new ResumeEvents.OfferLoaded(node.generation(), "A", saved, null, nonce("A")));
+        assertEquals(node.echo(), node.assistantEcho(), "same-profile inputs and reasons remain visible");
+        driver.submit(new ResumeEvents.Activated("B"));
+        assertFalse(node.assistantEcho().containsKey("inputs"), "switch hides the prior capture immediately");
+        for (String identity : Arrays.asList(nonce("B"), null)) {
+            driver.submit(new ResumeEvents.Activated("A"));
+            driver.submit(new ResumeEvents.OfferLoaded(node.generation(), "A", saved, null, identity));
+            assertFalse(node.assistantEcho().containsKey("inputs"), "different or unknown owner stays private");
+            assertTrue(node.echo().containsKey("inputs"), "the human retains the withheld capture's origin");
+        }
+        var own = new SessionResumeStore.Snapshot(SessionResumeStore.NO_PROJECT, saved.capturedAt(),
+                saved.inputs(), Map.of());
+        driver.submit(new ResumeEvents.Activated(null));
+        driver.submit(new ResumeEvents.OfferLoaded(node.generation(), SessionResumeStore.NO_PROJECT, own, null));
+        assertFalse(node.assistantEcho().containsKey("inputs"), "no-project history is not an open project");
+        assertTrue(node.echo().containsKey("inputs"));
+    }
+
     private static final String PROFILE_KEY = "/p/.analyser/project.fluxtion-settings";
 
     /** A same-profile capture: the snapshot and the active profile carry one creation nonce per key. */
